@@ -1,8 +1,8 @@
 # Intersect Messenger
 
 Private one-to-many chat PWA: you (admin) see a list of users, every user only sees a chat with you.
-Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (realtime pings) · Web Push.
-Yes I know of Matrix protocol and those chat apps
+Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (realtime pings) · Web Push. </br>
+Yes I know of Matrix protocol and those chat apps, but I choose to make it like so
 
 ## Deploy (about 10 minutes)
 
