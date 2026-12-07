@@ -1,4 +1,4 @@
-# Intersect Messenger
+# <img width="48" height="48" alt="icon-48" src="https://github.com/user-attachments/assets/e81c1df6-8b89-4247-ac2e-3556e5c39ff3" /> Intersect Messenger
 
 Private one-to-many chat PWA: you (admin) see a list of users, every user only sees a chat with you.
 Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (realtime pings) · Web Push. </br>
