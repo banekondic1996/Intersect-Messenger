@@ -1,0 +1,35 @@
+name = "intersect-messenger"
+main = "src/worker.js"
+compatibility_date = "2025-06-01"
+
+# Static PWA (public/) is served by Workers Static Assets, API lives in src/worker.js
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "intersect"
+database_id = "REPLACE_WITH_ID_FROM_wrangler_d1_create"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "intersect-media"
+
+# Realtime "ping" hub (WebSocket hibernation, available on the free plan via SQLite-backed DOs)
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
+
+# Daily cleanup of undelivered messages older than 30 days
+[triggers]
+crons = ["17 3 * * *"]
+
+[vars]
+VAPID_SUBJECT = "mailto:you@example.com"
+# Paste the public key printed by `node scripts/gen-vapid.mjs`
+VAPID_PUBLIC = "REPLACE_WITH_VAPID_PUBLIC_KEY"

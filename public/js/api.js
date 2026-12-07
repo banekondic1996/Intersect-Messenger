@@ -1,0 +1,79 @@
+// Thin API client. Credentials: X-User + X-Auth (derived token, never the password).
+let creds = null;
+let deviceId = '';
+export const setCreds = (c) => { creds = c; };
+export const getCreds = () => creds;
+export const setDevice = (d) => { deviceId = d; };
+
+export class ApiError extends Error {
+  constructor(status, code) { super(code || String(status)); this.status = status; this.code = code; }
+}
+
+function headers(extra = {}) {
+  return creds ? { 'X-User': creds.username, 'X-Auth': creds.authToken, 'X-Device': deviceId, ...extra } : extra;
+}
+
+async function call(method, path, body, opts = {}) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: headers(body && !(body instanceof Blob) ? { 'content-type': 'application/json' } : {}),
+      body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
+      cache: 'no-store',
+      ...opts,
+    });
+  } catch {
+    throw new ApiError(0, 'offline');
+  }
+  if (opts.raw) return res;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, data.error);
+  return data;
+}
+
+export const api = {
+  me: () => call('GET', '/api/me'),
+  setup: (b) => call('POST', '/api/setup', b),
+  saveProfile: (b) => call('POST', '/api/profile', b),
+  listUsers: () => call('GET', '/api/admin/users'),
+  createUser: (b) => call('POST', '/api/admin/users', b),
+  resetUser: (b) => call('PUT', '/api/admin/users', b),
+  deleteUser: (u) => call('DELETE', `/api/admin/users/${encodeURIComponent(u)}`),
+  send: (b) => call('POST', '/api/messages', b),
+  inbox: (exclude = []) => call('GET', '/api/messages' + (exclude.length ? `?exclude=${exclude.join(',')}` : '')),
+  verifyUser: (b) => call('POST', '/api/admin/verify', b),
+  deleteDevice: () => call('DELETE', '/api/device'),
+  changePassword: (authToken) => call('POST', '/api/password', { authToken }),
+  pushTest: (delay = 0) => call('POST', '/api/push/test' + (delay ? `?delay=${delay}` : '')),
+  rtcIce: () => call('GET', '/api/rtc/ice'),
+  ack: (ids) => call('POST', '/api/ack', { ids }),
+  retract: (id) => call('DELETE', `/api/messages/${id}`),
+  subscribe: (sub) => call('POST', '/api/push/subscribe', { sub }),
+  unsubscribe: (endpoint) => call('POST', '/api/push/unsubscribe', { endpoint }),
+  mute: (conv, ms) => call('POST', '/api/mute', { conv, ms }),
+  mutes: () => call('GET', '/api/mutes'),
+  klipy: (type, action, params) => call('GET', `/api/klipy/${type}/${action}?${new URLSearchParams(params)}`),
+  download: async (conv, id) => {
+    const res = await call('GET', `/api/media/${conv}/${id}`, undefined, { raw: true });
+    if (!res.ok) throw new ApiError(res.status, 'gone');
+    return res.arrayBuffer();
+  },
+  // XHR so we get upload progress
+  upload(conv, id, blob, onProgress) {
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.open('PUT', `/api/upload/${conv}/${id}`);
+      const h = headers();
+      for (const k in h) x.setRequestHeader(k, h[k]);
+      x.upload.onprogress = (e) => e.lengthComputable && onProgress && onProgress(e.loaded / e.total);
+      x.onload = () => (x.status < 300 ? resolve() : reject(new ApiError(x.status, 'upload')));
+      x.onerror = () => reject(new ApiError(0, 'offline'));
+      x.send(blob);
+    });
+  },
+  wsUrl() {
+    const p = location.protocol === 'https:' ? 'wss' : 'ws';
+    return `${p}://${location.host}/api/ws?u=${encodeURIComponent(creds.username)}&a=${creds.authToken}`;
+  },
+};

@@ -1,0 +1,493 @@
+// Intersect Messenger: Cloudflare Worker (API) + Durable Object (realtime pings) + static assets.
+// The server only ever sees ciphertext. Authentication uses a verifier (sha256 of a client-derived
+// token) that is cryptographically independent of the AES key, so a DB leak cannot decrypt anything.
+
+import { sendPush } from './push.js';
+
+const MAX_BODY_CHARS = 24000;
+const MAX_UPLOAD = 35 * 1024 * 1024 + 1024; // largest allowed (video) + encryption overhead
+const FOREVER = 253402300799000;
+const ID_RE = /^[A-Za-z0-9_-]{8,48}$/;
+const USER_RE = /^[a-z0-9][a-z0-9_.-]{2,23}$/;
+const DEVICE_RE = /^[A-Za-z0-9_-]{8,48}$/;
+const ACTIVE_DEVICE_MS = 30 * 86400000;
+const ROOM = 'guest';                       // special user: a shared room that any guest can join (see README)
+const ROOM_ACTIVE_MS = 2 * 86400000;
+
+const enc = new TextEncoder();
+const json = (data, status = 200, extra = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...extra },
+  });
+const err = (status, code) => json({ error: code }, status);
+
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const sha256hex = async (s) => hex(await crypto.subtle.digest('SHA-256', enc.encode(s)));
+const b64u = (buf) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+// ---------- auth ----------
+async function authenticate(request, env) {
+  const u = (request.headers.get('X-User') || '').toLowerCase();
+  const a = request.headers.get('X-Auth') || '';
+  return authCheck(env, u, a);
+}
+async function authCheck(env, u, a) {
+  if (!USER_RE.test(u) || !/^[0-9a-f]{64}$/.test(a)) return { status: 401 };
+  const row = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(u).first();
+  if (!row) return { status: 404 };
+  if (!safeEqual(await sha256hex(a), row.verifier)) return { status: 401 };
+  return { user: row };
+}
+async function getAdminName(env) {
+  const r = await env.DB.prepare('SELECT username FROM users WHERE is_admin = 1 LIMIT 1').first();
+  return r ? r.username : null;
+}
+const publicProfile = (r) => (r ? { username: r.username, displayName: r.display_name || r.username, avatar: r.avatar || null } : null);
+
+// ---------- Web Push ----------
+async function pushAll(env, username, { respectMute = true, conv = '*' } = {}) {
+  if (!env.VAPID_PRIVATE_JWK || !env.VAPID_PUBLIC) return [{ status: 0, text: 'VAPID keys are not configured on the server', host: '' }];
+  if (respectMute) {
+    const muted = await env.DB.prepare('SELECT 1 FROM mutes WHERE owner = ? AND conv IN (?, ?) AND until > ? LIMIT 1')
+      .bind(username, conv, '*', Date.now()).first();
+    if (muted) return [];
+  }
+  const { results } = await env.DB.prepare('SELECT endpoint FROM push_subs WHERE username = ?').bind(username).all();
+  return Promise.all(
+    results.map(async ({ endpoint }) => {
+      const r = await sendPush(endpoint, env);
+      if (r.status === 404 || r.status === 410) await env.DB.prepare('DELETE FROM push_subs WHERE endpoint = ?').bind(endpoint).run();
+      return r;
+    })
+  );
+}
+const pushTo = (env, username, conv) => pushAll(env, username, { conv });
+
+async function ping(env, usernames) {
+  try {
+    const stub = env.HUB.get(env.HUB.idFromName('hub'));
+    await stub.fetch('https://hub/notify', { method: 'POST', body: JSON.stringify({ to: usernames }) });
+  } catch {}
+}
+
+// ---------- helpers ----------
+function canAccessConv(user, conv) {
+  return user.is_admin ? true : user.username === conv;
+}
+async function convExists(env, conv) {
+  return !!(await env.DB.prepare('SELECT 1 FROM users WHERE username = ? AND is_admin = 0').bind(conv).first());
+}
+const mutedUntil = (n) => (n === -1 ? FOREVER : Number(n) > 0 ? Date.now() + Number(n) : 0);
+
+// ---------- routes ----------
+async function handleApi(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method;
+
+  // One-time owner setup
+  if (path === '/api/setup' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    if (!env.SETUP_KEY || !b.setupKey || !safeEqual(String(b.setupKey), env.SETUP_KEY)) return err(403, 'bad_setup_key');
+    if (await getAdminName(env)) return err(409, 'already_setup');
+    const u = String(b.username || '').toLowerCase();
+    if (!USER_RE.test(u) || !/^[0-9a-f]{64}$/.test(b.authToken || '')) return err(400, 'bad_input');
+    await env.DB.prepare('INSERT INTO users (username, is_admin, verifier, display_name, created_at) VALUES (?, 1, ?, ?, ?)')
+      .bind(u, await sha256hex(b.authToken), String(b.displayName || u).slice(0, 40), Date.now()).run();
+    return json({ ok: true });
+  }
+
+  // WebSocket (browsers cannot set headers on WS, so credentials come via query string)
+  if (path === '/api/ws') {
+    if (request.headers.get('Upgrade') !== 'websocket') return err(426, 'upgrade_required');
+    const a = await authCheck(env, (url.searchParams.get('u') || '').toLowerCase(), url.searchParams.get('a') || '');
+    if (!a.user) return err(a.status, 'auth');
+    const h = new Headers(request.headers);
+    h.set('X-User', a.user.username);
+    h.set('X-Role', a.user.is_admin ? 'admin' : 'user');
+    return env.HUB.get(env.HUB.idFromName('hub')).fetch(new Request('https://hub/connect', { headers: h }));
+  }
+
+  const auth = await authenticate(request, env);
+  if (!auth.user) return err(auth.status, auth.status === 404 ? 'no_such_user' : 'wrong_password');
+  const me = auth.user;
+  const isAdmin = !!me.is_admin;
+
+  if (path === '/api/me' && method === 'GET') {
+    const admin = isAdmin ? me : await env.DB.prepare('SELECT * FROM users WHERE is_admin = 1').first();
+    return json({
+      me: { ...publicProfile(me), isAdmin },
+      peer: isAdmin ? null : publicProfile(admin),
+      vapid: env.VAPID_PUBLIC || null,
+      klipy: !!env.KLIPY_KEY,
+    });
+  }
+
+  if (path === '/api/profile' && method === 'POST') {
+    if (me.username === ROOM) return err(403, 'room_profile'); // shared account: guests use per-message nicknames
+    const b = await request.json().catch(() => ({}));
+    const sets = [], vals = [];
+    if (typeof b.displayName === 'string') { sets.push('display_name = ?'); vals.push(b.displayName.trim().slice(0, 40) || me.username); }
+    if (typeof b.avatar === 'string') {
+      if (b.avatar !== '' && (!/^data:image\/(jpeg|png|webp);base64,/.test(b.avatar) || b.avatar.length > 80000)) return err(400, 'bad_avatar');
+      sets.push('avatar = ?'); vals.push(b.avatar || null);
+    }
+    if (sets.length) await env.DB.prepare(`UPDATE users SET ${sets.join(', ')} WHERE username = ?`).bind(...vals, me.username).run();
+    return json({ ok: true });
+  }
+
+  // ----- admin: manage users -----
+  if (path === '/api/admin/users') {
+    if (!isAdmin) return err(403, 'admin_only');
+    if (method === 'GET') {
+      const { results } = await env.DB.prepare('SELECT username, display_name, avatar, created_at FROM users WHERE is_admin = 0 ORDER BY created_at DESC').all();
+      return json({ users: results.map((r) => ({ username: r.username, displayName: r.display_name || r.username, avatar: r.avatar, createdAt: r.created_at })) });
+    }
+    if (method === 'POST' || method === 'PUT') {
+      const b = await request.json().catch(() => ({}));
+      const u = String(b.username || '').toLowerCase();
+      if (!USER_RE.test(u) || !/^[0-9a-f]{64}$/.test(b.authToken || '')) return err(400, 'bad_input');
+      const verifier = await sha256hex(b.authToken);
+      const exists = await env.DB.prepare('SELECT is_admin FROM users WHERE username = ?').bind(u).first();
+      if (method === 'POST') {
+        if (exists) return err(409, 'exists');
+        await env.DB.prepare('INSERT INTO users (username, is_admin, verifier, display_name, created_at) VALUES (?, 0, ?, ?, ?)')
+          .bind(u, verifier, String(b.displayName || u).slice(0, 40), Date.now()).run();
+      } else {
+        if (!exists || exists.is_admin) return err(404, 'no_such_user');
+        await env.DB.prepare('UPDATE users SET verifier = ? WHERE username = ?').bind(verifier, u).run();
+      }
+      return json({ ok: true });
+    }
+  }
+  // Check a user's password hash without changing anything (used to add an existing user on another admin device).
+  if (path === '/api/admin/verify' && method === 'POST') {
+    if (!isAdmin) return err(403, 'admin_only');
+    const b = await request.json().catch(() => ({}));
+    const u = String(b.username || '').toLowerCase();
+    if (!USER_RE.test(u) || !/^[0-9a-f]{64}$/.test(b.authToken || '')) return err(400, 'bad_input');
+    const row = await env.DB.prepare('SELECT verifier FROM users WHERE username = ? AND is_admin = 0').bind(u).first();
+    if (!row) return err(404, 'no_such_user');
+    if (!safeEqual(await sha256hex(b.authToken), row.verifier)) return err(401, 'wrong_password');
+    return json({ ok: true });
+  }
+  if (path === '/api/device' && method === 'DELETE') {
+    const dev = request.headers.get('X-Device') || '';
+    if (isAdmin && DEVICE_RE.test(dev)) {
+      await env.DB.batch([env.DB.prepare('DELETE FROM acks WHERE device = ?').bind(dev), env.DB.prepare('DELETE FROM devices WHERE id = ? AND username = ?').bind(dev, me.username)]);
+    }
+    return json({ ok: true });
+  }
+  if (path.startsWith('/api/admin/users/') && method === 'DELETE') {
+    if (!isAdmin) return err(403, 'admin_only');
+    const u = decodeURIComponent(path.split('/').pop()).toLowerCase();
+    if (!(await convExists(env, u))) return err(404, 'no_such_user');
+    const list = await env.MEDIA.list({ prefix: `${u}/` });
+    if (list.objects.length) await env.MEDIA.delete(list.objects.map((o) => o.key));
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM acks WHERE msg_id IN (SELECT id FROM messages WHERE conv = ?)').bind(u),
+      env.DB.prepare('DELETE FROM messages WHERE conv = ?').bind(u),
+      env.DB.prepare('DELETE FROM push_subs WHERE username = ?').bind(u),
+      env.DB.prepare('DELETE FROM mutes WHERE owner = ? OR conv = ?').bind(u, u),
+      env.DB.prepare('DELETE FROM users WHERE username = ?').bind(u),
+    ]);
+    return json({ ok: true });
+  }
+
+  // ----- messages -----
+  if (path === '/api/messages' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    const id = String(b.id || '');
+    const body = String(b.body || '');
+    if (!ID_RE.test(id) || !body || body.length > MAX_BODY_CHARS) return err(400, 'bad_input');
+    const conv = isAdmin ? String(b.conv || '').toLowerCase() : me.username;
+    if (isAdmin && !(await convExists(env, conv))) return err(404, 'no_such_user');
+    const isRoom = !isAdmin && me.username === ROOM;
+    const dev = request.headers.get('X-Device') || '';
+    if (isRoom && !DEVICE_RE.test(dev)) return err(400, 'device');
+    let r2Key = null;
+    if (b.media) {
+      r2Key = `${conv}/${id}.enc`;
+      if (!(await env.MEDIA.head(r2Key))) return err(400, 'media_missing');
+    }
+    const res = await env.DB.prepare('INSERT OR IGNORE INTO messages (id, conv, from_admin, body, r2_key, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(id, conv, isAdmin ? 1 : 0, body, r2Key, Date.now()).run();
+    if (res.meta.changes) {
+      if (isRoom) await env.DB.prepare('INSERT OR IGNORE INTO acks (device, msg_id) VALUES (?, ?)').bind(dev, id).run(); // the sender already has it
+      const recipient = isAdmin ? conv : await getAdminName(env);
+      if (recipient) {
+        ctx.waitUntil(Promise.all([ping(env, isRoom ? [recipient, ROOM] : [recipient]), pushTo(env, recipient, conv)]));
+      }
+    }
+    return json({ ok: true });
+  }
+
+  if (path === '/api/messages' && method === 'GET') {
+    let q;
+    if (isAdmin) {
+      const dev = request.headers.get('X-Device') || '';
+      if (!DEVICE_RE.test(dev)) return err(400, 'device');
+      await env.DB.prepare('INSERT INTO devices (id, username, last_seen) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, username = excluded.username')
+        .bind(dev, me.username, Date.now()).run();
+      // convs this device has no key for are skipped so they can't starve the queue
+      const ex = (url.searchParams.get('exclude') || '').split(',').filter((c) => USER_RE.test(c)).slice(0, 50);
+      const exSql = ex.length ? ` AND conv NOT IN (${ex.map(() => '?').join(',')})` : '';
+      q = env.DB.prepare(`SELECT id, conv, body, r2_key, created_at FROM messages WHERE from_admin = 0 AND id NOT IN (SELECT msg_id FROM acks WHERE device = ?)${exSql} ORDER BY created_at ASC LIMIT 50`).bind(dev, ...ex);
+    } else if (me.username === ROOM) {
+      const dev = request.headers.get('X-Device') || '';
+      if (!DEVICE_RE.test(dev)) return err(400, 'device');
+      await env.DB.prepare('INSERT INTO devices (id, username, last_seen) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, username = excluded.username')
+        .bind(dev, me.username, Date.now()).run();
+      q = env.DB.prepare('SELECT id, conv, body, r2_key, created_at FROM messages WHERE conv = ? AND id NOT IN (SELECT msg_id FROM acks WHERE device = ?) ORDER BY created_at ASC LIMIT 50').bind(ROOM, dev);
+    } else {
+      q = env.DB.prepare('SELECT id, conv, body, r2_key, created_at FROM messages WHERE conv = ? AND from_admin = 1 ORDER BY created_at ASC LIMIT 50').bind(me.username);
+    }
+    const { results } = await q.all();
+    return json({ messages: results.map((m) => ({ id: m.id, conv: m.conv, body: m.body, media: !!m.r2_key, createdAt: m.created_at })) });
+  }
+
+  if (path === '/api/ack' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    const ids = (Array.isArray(b.ids) ? b.ids : []).filter((i) => ID_RE.test(i)).slice(0, 100);
+    if (!ids.length) return json({ ok: true });
+    const marks = ids.map(() => '?').join(',');
+    if (isAdmin || me.username === ROOM) {
+      const dev = request.headers.get('X-Device') || '';
+      if (!DEVICE_RE.test(dev)) return err(400, 'device');
+      const sel = isAdmin ? 'from_admin = 0' : 'conv = ?';
+      const { results: rows } = await env.DB.prepare(`SELECT id, conv, from_admin, r2_key FROM messages WHERE id IN (${marks}) AND ${sel}`).bind(...ids, ...(isAdmin ? [] : [ROOM])).all();
+      if (rows.length) await env.DB.batch(rows.map((r) => env.DB.prepare('INSERT OR IGNORE INTO acks (device, msg_id) VALUES (?, ?)').bind(dev, r.id)));
+      const adminName = isAdmin ? me.username : await getAdminName(env);
+      const now = Date.now();
+      for (const r of rows) {
+        // still waiting: an active admin device (for messages sent by users) or, in the guest room, an active guest device
+        const waiting = await env.DB.prepare(`SELECT 1 FROM devices d WHERE NOT EXISTS (SELECT 1 FROM acks a WHERE a.device = d.id AND a.msg_id = ?)
+          AND ((? = 0 AND d.username = ? AND d.last_seen > ?) OR (? = ? AND d.username = ? AND d.last_seen > ?)) LIMIT 1`)
+          .bind(r.id, r.from_admin, adminName, now - ACTIVE_DEVICE_MS, r.conv, ROOM, ROOM, now - ROOM_ACTIVE_MS).first();
+        if (waiting) continue;
+        if (r.r2_key) await env.MEDIA.delete(r.r2_key);
+        await env.DB.batch([env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(r.id), env.DB.prepare('DELETE FROM acks WHERE msg_id = ?').bind(r.id)]);
+      }
+      return json({ ok: true });
+    }
+    const cond = isAdmin ? 'from_admin = 0' : 'from_admin = 1 AND conv = ?';
+    const args = isAdmin ? ids : [...ids, me.username];
+    const { results } = await env.DB.prepare(`SELECT id, r2_key FROM messages WHERE id IN (${marks}) AND ${cond}`).bind(...args).all();
+    const keys = results.map((r) => r.r2_key).filter(Boolean);
+    if (keys.length) await env.MEDIA.delete(keys);
+    if (results.length) {
+      const found = results.map((r) => r.id);
+      await env.DB.prepare(`DELETE FROM messages WHERE id IN (${found.map(() => '?').join(',')})`).bind(...found).run();
+    }
+    return json({ ok: true });
+  }
+
+  // Sender retracts a not-yet-delivered message
+  if (path.startsWith('/api/messages/') && method === 'DELETE') {
+    const id = path.split('/').pop();
+    if (!ID_RE.test(id)) return err(400, 'bad_input');
+    const row = await env.DB.prepare('SELECT r2_key, conv, from_admin FROM messages WHERE id = ?').bind(id).first();
+    if (row && ((isAdmin && row.from_admin === 1) || (!isAdmin && row.from_admin === 0 && row.conv === me.username))) {
+      if (row.r2_key) await env.MEDIA.delete(row.r2_key);
+      await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+    }
+    return json({ ok: true });
+  }
+
+  // ----- media (always encrypted blobs: [ver(1)][iv(12)][ciphertext]) -----
+  const mediaMatch = path.match(/^\/api\/(upload|media)\/([a-z0-9_.-]+)\/([A-Za-z0-9_-]+)$/);
+  if (mediaMatch) {
+    const [, kind, conv, id] = mediaMatch;
+    if (!ID_RE.test(id) || !canAccessConv(me, conv)) return err(403, 'forbidden');
+    const key = `${conv}/${id}.enc`;
+    if (kind === 'upload' && method === 'PUT') {
+      if (isAdmin && !(await convExists(env, conv))) return err(404, 'no_such_user');
+      const declared = Number(request.headers.get('content-length') || 0);
+      if (declared > MAX_UPLOAD) return err(413, 'too_large');
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > MAX_UPLOAD || buf.byteLength < 30) return err(413, 'too_large');
+      await env.MEDIA.put(key, buf, { httpMetadata: { contentType: 'application/octet-stream' } });
+      return json({ ok: true });
+    }
+    if (kind === 'media' && method === 'GET') {
+      const obj = await env.MEDIA.get(key);
+      if (!obj) return err(404, 'gone');
+      return new Response(obj.body, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' } });
+    }
+  }
+
+  // ----- push + mute -----
+  if (path === '/api/push/subscribe' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    const s = b.sub;
+    if (!s || typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://')) return err(400, 'bad_input');
+    await env.DB.prepare('INSERT INTO push_subs (endpoint, username, sub) VALUES (?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET username = excluded.username, sub = excluded.sub')
+      .bind(s.endpoint, me.username, JSON.stringify(s)).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/push/unsubscribe' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    await env.DB.prepare('DELETE FROM push_subs WHERE endpoint = ? AND username = ?').bind(String(b.endpoint || ''), me.username).run();
+    return json({ ok: true });
+  }
+  // ICE servers for WebRTC calls / direct transfers: Cloudflare TURN (if configured) + free public STUN as fallback.
+  if (path === '/api/rtc/ice' && method === 'GET') {
+    const stun = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+    if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return json({ iceServers: stun, turn: false });
+    try {
+      const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`, {
+        method: 'POST', headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 14400 }),
+      });
+      if (!r.ok) throw new Error('turn ' + r.status);
+      const d = await r.json();
+      const list = Array.isArray(d.iceServers) ? d.iceServers : d.iceServers ? [d.iceServers] : [];
+      if (!list.length) throw new Error('empty');
+      return json({ iceServers: [...list, ...stun], turn: true });
+    } catch { return json({ iceServers: stun, turn: false }); }
+  }
+
+  // Diagnostics: sends a real push to this user's own subscriptions and reports what the push service answered.
+  if (path === '/api/push/test' && method === 'POST') {
+    const { results: subs } = await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE username = ?').bind(me.username).all();
+    const delay = Math.min(60, Math.max(0, Number(new URL(request.url).searchParams.get('delay')) || 0));
+    if (delay) { // lets you close the app first, then see whether the push wakes the phone
+      ctx.waitUntil(new Promise((r) => setTimeout(r, delay * 1000)).then(() => pushAll(env, me.username, { respectMute: false })));
+      return json({ subscriptions: subs[0].n, scheduled: delay });
+    }
+    const res = await pushAll(env, me.username, { respectMute: false });
+    return json({ subscriptions: subs[0].n, results: res });
+  }
+
+  // Change own password: the client derives a new auth token; the server keeps only its hash.
+  if (path === '/api/password' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    if (!/^[0-9a-f]{64}$/.test(b.authToken || '') || me.username === ROOM) return err(400, 'bad_input');
+    await env.DB.prepare('UPDATE users SET verifier = ? WHERE username = ?').bind(await sha256hex(b.authToken), me.username).run();
+    return json({ ok: true });
+  }
+
+  if (path === '/api/mute' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    const conv = isAdmin ? String(b.conv || '*') : me.username;
+    const until = mutedUntil(b.ms);
+    if (until === 0) await env.DB.prepare('DELETE FROM mutes WHERE owner = ? AND conv = ?').bind(me.username, conv).run();
+    else await env.DB.prepare('INSERT INTO mutes (owner, conv, until) VALUES (?, ?, ?) ON CONFLICT(owner, conv) DO UPDATE SET until = excluded.until').bind(me.username, conv, until).run();
+    return json({ ok: true, until });
+  }
+  if (path === '/api/mutes' && method === 'GET') {
+    const { results } = await env.DB.prepare('SELECT conv, until FROM mutes WHERE owner = ? AND until > ?').bind(me.username, Date.now()).all();
+    return json({ mutes: results });
+  }
+
+  // ----- KLIPY proxy (keeps the API key off the client) -----
+  const k = path.match(/^\/api\/klipy\/(gifs|stickers)\/(trending|search)$/);
+  if (k && method === 'GET') {
+    if (!env.KLIPY_KEY) return err(503, 'klipy_not_configured');
+    const up = new URL(`https://api.klipy.com/api/v1/${encodeURIComponent(env.KLIPY_KEY)}/${k[1]}/${k[2]}`);
+    const q = url.searchParams.get('q');
+    if (q) up.searchParams.set('q', q.slice(0, 80));
+    up.searchParams.set('page', String(Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1)));
+    up.searchParams.set('per_page', String(Math.min(36, parseInt(url.searchParams.get('per_page') || '24', 10) || 24)));
+    up.searchParams.set('customer_id', (await sha256hex(me.username)).slice(0, 32));
+    const res = await fetch(up.toString(), { headers: { accept: 'application/json' } });
+    return new Response(res.body, { status: res.status, headers: { 'content-type': 'application/json', 'cache-control': 'private, max-age=60' } });
+  }
+
+  return err(404, 'not_found');
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/')) {
+      try {
+        return await handleApi(request, env, ctx);
+      } catch (e) {
+        return json({ error: 'server', detail: String(e && e.message || e) }, 500);
+      }
+    }
+    return env.ASSETS.fetch(request);
+  },
+
+  // Safety net: undelivered messages are dropped after 30 days (R2 objects expire via lifecycle rule).
+  async scheduled(_event, env) {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM messages WHERE created_at < ?').bind(Date.now() - 30 * 86400000),
+      env.DB.prepare('DELETE FROM messages WHERE conv = ? AND created_at < ?').bind(ROOM, Date.now() - 7 * 86400000),
+      env.DB.prepare('DELETE FROM acks WHERE msg_id NOT IN (SELECT id FROM messages)'),
+      env.DB.prepare('DELETE FROM devices WHERE last_seen < ?').bind(Date.now() - 90 * 86400000),
+    ]);
+  },
+};
+
+// Realtime: clients keep a hibernating WebSocket open and get a 1-byte "n" ping when something is waiting.
+// They then fetch /api/messages. Nothing sensitive ever travels over this socket.
+export class Hub {
+  constructor(state) {
+    this.state = state;
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+  }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === '/connect') {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      const me = request.headers.get('X-User') || 'x', admin = request.headers.get('X-Role') === 'admin';
+      this.state.acceptWebSocket(server, [me, admin ? 'role:admin' : 'role:user']);
+      this.presence(me, admin, true, server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === '/notify') {
+      const { to } = await request.json();
+      for (const u of to || []) for (const ws of this.state.getWebSockets(u)) { try { ws.send('n'); } catch {} }
+      return new Response('ok');
+    }
+    return new Response('not found', { status: 404 });
+  }
+  // Signaling relay for calls / direct file transfer. Payloads are opaque: the clients encrypt SDP + ICE with the chat key,
+  // so this server only sees who talks to whom. A user can only reach the admin; the admin can reach any user.
+  webSocketMessage(ws, msg) {
+    if (typeof msg !== 'string' || msg.length > 24000 || msg[0] !== '{') return;
+    let m; try { m = JSON.parse(msg); } catch { return; }
+    const tags = this.state.getTags(ws), me = tags[0], isAdmin = tags.includes('role:admin');
+    if (isAdmin && typeof m.to !== 'string') return;
+    const conv = isAdmin ? m.to.toLowerCase() : me;
+    const targets = isAdmin ? this.state.getWebSockets(conv) : this.state.getWebSockets('role:admin');
+    const send = (sock, o) => { try { sock.send(JSON.stringify(o)); } catch {} };
+    if (m.t === 'peek') return send(ws, { t: 'presence', conv, online: targets.length > 0 });
+    if (m.t === 'sig' && typeof m.sid === 'string' && /^[A-Za-z0-9_-]{8,48}$/.test(m.sid) && typeof m.d === 'string') {
+      const out = { t: 'sig', conv, sid: m.sid, d: m.d };
+      for (const t of targets) send(t, out);
+      if (m.echo) for (const t of this.state.getWebSockets(me)) if (t !== ws) send(t, { ...out, echo: true }); // e.g. "answered on another device"
+    }
+  }
+  // Tell the other side when someone comes online / goes offline (used to enable the call buttons).
+  presence(me, admin, online, self) {
+    const send = (sock, o) => { try { sock.send(JSON.stringify(o)); } catch {} };
+    if (admin) {
+      for (const u of this.state.getWebSockets('role:user')) if (u !== self) send(u, { t: 'presence', conv: this.state.getTags(u)[0], online });
+    } else {
+      const adm = this.state.getWebSockets('role:admin');
+      for (const a of adm) send(a, { t: 'presence', conv: me, online });
+      if (online && self) send(self, { t: 'presence', conv: me, online: adm.length > 0 });
+    }
+  }
+  gone(ws) {
+    try {
+      const tags = this.state.getTags(ws), me = tags[0], admin = tags.includes('role:admin');
+      if (!this.state.getWebSockets(me).some((x) => x !== ws && x.readyState === 1)) this.presence(me, admin, false, ws);
+    } catch {}
+    try { ws.close(); } catch {}
+  }
+  webSocketClose(ws) { this.gone(ws); }
+  webSocketError(ws) { this.gone(ws); }
+}
