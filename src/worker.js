@@ -1,3 +1,4 @@
+import { SCHEMA } from './schema.js';
 // Intersect Messenger: Cloudflare Worker (API) + Durable Object (realtime pings) + static assets.
 // The server only ever sees ciphertext. Authentication uses a verifier (sha256 of a client-derived
 // token) that is cryptographically independent of the AES key, so a DB leak cannot decrypt anything.
@@ -142,7 +143,7 @@ async function handleApi(request, env, ctx) {
   // Public settings the login screen needs
   if (path === '/api/config' && method === 'GET') {
     const g = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(ROOM).first();
-    return json({ google: env.GOOGLE_CLIENT_ID || null, guest: !!g });
+    return new Response(JSON.stringify({ app: 'intersect', google: env.GOOGLE_CLIENT_ID || null, guest: !!g }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
   }
 
   // Sign in with Google: verifies the ID token, creates the account on first use, returns a server-issued token.
@@ -521,9 +522,32 @@ async function handleApi(request, env, ctx) {
   return err(404, 'not_found');
 }
 
+// First request after a deploy: create the tables and (if no VAPID secret is set) generate Web Push keys, so "Deploy to Cloudflare" works with no manual steps.
+let readyP = null, genVapid = null;
+const b64uBuf = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function ensureReady(env) {
+  return (readyP ||= (async () => {
+    await env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q)));
+    if (!env.VAPID_PRIVATE_JWK || !env.VAPID_PUBLIC || env.VAPID_PUBLIC.startsWith('REPLACE')) {
+      const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'vapid'").first();
+      if (row) genVapid = JSON.parse(row.v);
+      else {
+        const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+        const jwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
+        genVapid = { VAPID_PUBLIC: b64uBuf(await crypto.subtle.exportKey('raw', kp.publicKey)), VAPID_PRIVATE_JWK: JSON.stringify({ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d }) };
+        await env.DB.prepare("INSERT OR IGNORE INTO kv (k, v) VALUES ('vapid', ?)").bind(JSON.stringify(genVapid)).run();
+        const again = await env.DB.prepare("SELECT v FROM kv WHERE k = 'vapid'").first(); if (again) genVapid = JSON.parse(again.v);
+      }
+    }
+  })().catch((e) => { readyP = null; throw e; }));
+}
+const withKeys = (env) => (genVapid ? Object.assign(Object.create(env), genVapid) : env);
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env0, ctx) {
     const url = new URL(request.url);
+    let env = env0;
+    if (url.pathname.startsWith('/api/')) { try { await ensureReady(env0); env = withKeys(env0); } catch (e) { return json({ error: 'init', detail: String(e && e.message || e) }, 500); } }
     if (url.pathname.startsWith('/api/')) {
       try {
         return await handleApi(request, env, ctx);
@@ -535,7 +559,10 @@ export default {
   },
 
   // Safety net: undelivered messages are dropped after 30 days (R2 objects expire via lifecycle rule).
-  async scheduled(_event, env) {
+  async scheduled(_event, env0) {
+    await ensureReady(env0); const env = withKeys(env0);
+    // media is normally deleted on delivery; this sweeps anything left behind for more than a day
+    try { let cursor; do { const l = await env.MEDIA.list({ cursor, limit: 500 }); const old = l.objects.filter((o) => Date.now() - new Date(o.uploaded).getTime() > 86400000).map((o) => o.key); if (old.length) await env.MEDIA.delete(old); cursor = l.truncated ? l.cursor : null; } while (cursor); } catch {}
     await env.DB.batch([
       env.DB.prepare('DELETE FROM messages WHERE created_at < ?').bind(Date.now() - 30 * 86400000),
       env.DB.prepare('DELETE FROM messages WHERE conv = ? AND created_at < ?').bind(ROOM, Date.now() - 7 * 86400000),

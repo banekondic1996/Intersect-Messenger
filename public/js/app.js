@@ -149,7 +149,8 @@ function showLogin(msg = '', setupMode = false) {
     h('p', { class: 'sub' }, setupMode ? 'Create the admin account once.' : 'Private. End-to-end encrypted.'),
     form,
     !setupMode && alt,
-    h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); showLogin('', !setupMode); } }, setupMode ? 'Back to log in' : 'Owner setup'));
+    h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); showLogin('', !setupMode); } }, setupMode ? 'Back to log in' : 'Owner setup'),
+    !setupMode && h('a', { class: 'link', href: '#', style: { display: 'block', marginTop: '8px' }, onclick: (e) => { e.preventDefault(); openServerSheet(); } }, 'Use another server'));
   root.replaceChildren(h('div', { class: 'center-screen' }, card));
   user.focus();
 }
@@ -306,7 +307,8 @@ async function startApp(info) {
   S.unread = (await db.kvGet('unread')) || {};
   S.nick = (await db.kvGet('nick')) || '';
   buildShell();
-  if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); } else { mxStart(); }
+  if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); }
+  mxStart();
   connectWS(); pullInbox(); flushOutbox(); loadMutes(); applyRetention(); setInterval(applyRetention, 3600000);
   if (Notification.permission === 'granted') subscribePush().catch(() => {}); else maybePromptNotifications();
   checkShare();
@@ -380,21 +382,22 @@ function previewOf(r) {
 }
 let sideTimer;
 function sideItems() {
-  if (S.me.isAdmin) return S.users;
+  const rooms0 = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat' }));
+  if (S.me.isAdmin) return [...S.users, ...rooms0];
   const owner = { username: S.me.username, displayName: (S.peer && S.peer.displayName) || 'Owner', avatar: S.peer && S.peer.avatar };
   const rooms = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat' }));
-  return [owner, ...rooms];
+  return S.settings.hideOwner ? rooms : [owner, ...rooms];
 }
 function renderSidebar() { clearTimeout(sideTimer); sideTimer = setTimeout(doRenderSidebar, 40); }
 async function doRenderSidebar() {
   if (!sideEl) return;
   const q = (sideEl.querySelector('input')?.value || '').toLowerCase();
-  const rows = await Promise.all(sideItems().map(async (u) => ({ u, last: await db.lastMsg(u.username), locked: S.me.isAdmin && (!(await db.keyGet(u.username)) || noKeyConvs.has(u.username)) })));
+  const rows = await Promise.all(sideItems().map(async (u) => ({ u, last: await db.lastMsg(u.username), locked: S.me.isAdmin && !isMx(u.username) && (!(await db.keyGet(u.username)) || noKeyConvs.has(u.username)) })));
   rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0));
   const list = h('div', { class: 'list' });
   rows.filter((r) => !q || r.u.username.includes(q) || (r.u.displayName || '').toLowerCase().includes(q)).forEach(({ u, last, locked }) => {
     const muted = (S.mutes[u.username] || 0) > Date.now();
-    const itemBtn = h('button', { class: 'item' + (S.conv === u.username ? ' active' : ''), onclick: () => { if (itemBtn._lp) { itemBtn._lp = false; return; } openConv(u.username); } },
+    const itemBtn = h('button', { class: 'item' + (S.conv === u.username ? ' active' : ''), 'data-conv': u.username, onclick: () => { if (itemBtn._lp) { itemBtn._lp = false; return; } if (Date.now() - sideOpened < 500) return; openConv(u.username); } },
       h('div', { class: 'avwrap', onclick: (e) => { if (u.avatar) { e.stopPropagation(); viewAvatar(u); } } }, avatarEl(u, 50)),
       h('div', { class: 'meta' },
         h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username), h('span', { class: 'time' }, last ? fmtTime(last.ts) : '')),
@@ -402,18 +405,34 @@ async function doRenderSidebar() {
     longPress(itemBtn, () => itemMenu(u));
     list.append(itemBtn);
   });
-  if (S.me.isAdmin && !S.users.length) list.append(h('div', { class: 'empty' }, 'No users yet. Tap + to create one.'));
-  if (!S.me.isAdmin) for (const id of Object.keys(mxInvites)) list.prepend(h('button', { class: 'item invite', onclick: () => openInvite(id) }, h('div', { class: 'avwrap' }, avatarEl({ username: '✉' }, 50)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Invitation from ' + (mxInvites[id].by || 'someone'))), h('div', { class: 'prev' }, 'Tap to accept or decline'))));
+  if (S.me.isAdmin && !S.users.length && !Object.keys(mxRooms).length) list.append(h('div', { class: 'empty' }, 'No users yet. Tap + to create one.'));
+  for (const id of Object.keys(mxInvites)) list.prepend(h('button', { class: 'item invite', onclick: () => openInvite(id) }, h('div', { class: 'avwrap' }, avatarEl({ username: '✉' }, 50)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Invitation from ' + (mxInvites[id].by || 'someone'))), h('div', { class: 'prev' }, 'Tap to accept or decline'))));
+  wireSideTap();
   const search = sideEl.querySelector('input');
   const keep = search && document.activeElement === search;
   sideEl.replaceChildren(
     h('div', { class: 'side-head' }, h('div', { onclick: openSettings, style: { cursor: 'pointer' } }, avatarEl(S.me, 38)), h('h2', {}, 'Intersect Messenger'),
-      h('button', { class: 'icon-btn', 'aria-label': S.me.isAdmin ? 'Add user' : 'New chat', html: ic.userPlus, onclick: () => (S.me.isAdmin ? openUserSheet() : mxEnabled() ? openMatrixNew() : toast('Not available here')) }),
+      h('button', { class: 'icon-btn', 'aria-label': 'Add chat', html: ic.userPlus, onclick: () => (mxEnabled() || S.me.isAdmin ? openAddChat() : toast('Not available here')) }),
       h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: sideMenu })),
     h('div', { class: 'side-search' }, h('input', { class: 'input', placeholder: 'Search', value: q, oninput: renderSidebar })),
     list);
   if (keep) { const i = sideEl.querySelector('input'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
   updateBadge();
+}
+// The list is re-rendered often (sync, unread counts). A tap whose button was replaced between press and release never became a
+// "click", so the first tap after e.g. swiping back was lost. Open on pointerup using the conversation id captured at press time.
+let sideTapWired = null, sideDown = null, sideOpened = 0;
+function wireSideTap() {
+  if (sideTapWired === sideEl) return; sideTapWired = sideEl;
+  sideEl.addEventListener('pointerdown', (e) => { const b = e.target.closest && e.target.closest('.item[data-conv]'); sideDown = b ? { conv: b.dataset.conv, x: e.clientX, y: e.clientY, t: Date.now(), av: !!e.target.closest('.avwrap') } : null; });
+  sideEl.addEventListener('pointerup', (e) => {
+    const d = sideDown; sideDown = null;
+    if (!d || Date.now() - d.t > 450 || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10) return;
+    const b = e.target.closest && e.target.closest('.item[data-conv]');
+    if (!b || b.dataset.conv !== d.conv || b._lp) return;
+    if (d.av && b.querySelector('.avwrap img')) return; // avatar tap opens the photo instead
+    sideOpened = Date.now(); openConv(d.conv);
+  });
 }
 function updateBadge() {
   const total = Object.values(S.unread).reduce((a, b) => a + b, 0);
@@ -458,20 +477,26 @@ async function openConv(conv) {
   composerEl.wrap.style.display = '';
   await renderChat();
   markRead(conv);
-  if (S.me.isAdmin && (!(await db.keyGet(conv)) || noKeyConvs.has(conv))) openExistingSheet(conv);
+  if (S.me.isAdmin && !isMx(conv) && (!(await db.keyGet(conv)) || noKeyConvs.has(conv))) openExistingSheet(conv);
 }
 // Back (phone) first dismisses whatever is on top of the chat: shared panel, search, emoji/attach drawer, keyboard. Only then it leaves the chat.
 function dismissTop() {
+  if (viewerEnd) { viewerEnd(); return true; }
   if (mediaPanel) { closeMediaPanel(); return true; }
   if (searchState) { closeSearch(); return true; }
   if (drawerEl && (drawerEl.classList.contains('open') || menuEl.classList.contains('open'))) { closeDrawer(); return true; }
   if (keyboardOpen()) { hideKeyboard(); return true; }
   return false;
 }
+// Outside a chat (login screen, chat list) the first Back closes the keyboard: give it a history entry when a field is focused.
+document.addEventListener('focusin', (e) => {
+  if (!e.target || !/^(INPUT|TEXTAREA)$/.test(e.target.tagName) || (appEl && appEl.classList.contains('in-chat'))) return;
+  if (!(history.state && history.state.kb)) history.pushState({ kb: 1 }, '');
+});
 let ignorePop = false;
 window.addEventListener('popstate', () => {
   if (ignorePop) { ignorePop = false; return; }
-  if (!appEl || !appEl.classList.contains('in-chat')) return;
+  if (!appEl || !appEl.classList.contains('in-chat')) { if (keyboardOpen()) hideKeyboard(); return; }
   // Something was on top (keyboard, emoji window, panel…): close just that and step forward again, so the chat's history entry is
   // restored without creating a new one (browsers may skip entries added without a tap, which made the 2nd back do nothing).
   if (dismissTop()) { ignorePop = true; history.forward(); setTimeout(() => { ignorePop = false; }, 600); return; }
@@ -492,6 +517,7 @@ async function renderChat() {
   const recs = await db.msgsByConv(V.conv, V.count);
   if (!recs.length) m.append(helloEl());
   recs.forEach((r) => addRow(r));
+  pinIdx = 0; renderPinBar();
   V.pinned = true; m.scrollTop = m.scrollHeight;
   requestAnimationFrame(() => { V.stick(); setTimeout(V.stick, 250); });
   updateSendBar();
@@ -785,6 +811,7 @@ function buildRow(rec, gap = false) {
 }
 
 // Photo viewer: zoom (wheel / pinch / double-tap), pan, and switch photos any time (arrows, swipe at 1x, keyboard).
+let viewerEnd = null; // set while the full-screen photo viewer is open, so Back closes it first
 async function openViewer(rec) {
   const list = (rec.grp ? groupMembers(rec.grp).filter((r) => r.kind === 'image') : [rec]).sort((a, b) => (a.gi || 0) - (b.gi || 0));
   const urlsL = (await Promise.all(list.map((r) => urlFor(r.id)))).filter(Boolean);
@@ -816,6 +843,7 @@ async function openViewer(rec) {
   };
   const zoomTo = (v) => { sc = Math.max(1, Math.min(6, v)); if (sc === 1) tx = ty = 0; clampPan(); apply(); };
   const end = () => {
+    if (viewerEnd === end) viewerEnd = null;
     lb.remove(); document.removeEventListener('keydown', key);
     const eat = (ev) => { ev.stopPropagation(); ev.preventDefault(); }; // the tap that closed the viewer must not hit whatever is behind it
     document.addEventListener('click', eat, true); setTimeout(() => document.removeEventListener('click', eat, true), 450);
@@ -860,6 +888,7 @@ async function openViewer(rec) {
   });
   lb.addEventListener('pointercancel', (e) => { ptrs.delete(e.pointerId); if (dragX) { dragX = 0; place(true); } });
   document.body.append(lb);
+  viewerEnd = end;
   show(i, false);
 }
 
@@ -880,7 +909,7 @@ function pickEmoji(onPick) {
   const sh = openSheet('Choose emoji', body);
 }
 function showMsgMenu(rec, el) {
-  const myRole = S.me.isAdmin ? 'a' : 'u';
+  const myRole = roleOf(rec.conv);
   const r = el.getBoundingClientRect();
   const wrap = h('div', { class: 'ctx-wrap', onpointerdown: (e) => { if (e.target === wrap) close(); } });
   const close = () => { wrap.classList.remove('in'); setTimeout(() => wrap.remove(), 200); };
@@ -888,6 +917,8 @@ function showMsgMenu(rec, el) {
   const acts = h('div', { class: 'acts glass' },
     rec.type !== 'locked' && h('button', { onclick: () => { close(); startReply(rec); } }, h('span', { html: ic.reply }), 'Reply'),
     rec.type === 'text' && h('button', { onclick: () => { close(); navigator.clipboard && navigator.clipboard.writeText(rec.text).then(() => toast('Copied')); } }, h('span', { html: ic.copy }), 'Copy'),
+    rec.type !== 'locked' && h('button', { onclick: () => { close(); openForward(rec); } }, h('span', { html: ic.forward }), 'Forward'),
+    h('button', { onclick: () => { close(); setPin(rec); } }, h('span', { html: ic.pushpin }), rec.pinned ? 'Unpin' : 'Pin'),
     h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, false); } }, h('span', { html: ic.trash }), 'Delete for me'),
     rec.mine && h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, true); } }, h('span', { html: ic.trash }), 'Delete for everyone'));
   const ctx = h('div', { class: 'ctx' }, rx, acts);
@@ -895,7 +926,7 @@ function showMsgMenu(rec, el) {
   let left = rec.mine ? r.right - w : r.left;
   left = Math.max(10, Math.min(left, innerWidth - w - 10));
   let top = Math.max(56, r.top - 60);
-  const total = 60 + (rec.type === 'text' ? 4 : 3) * 46 + 20;
+  const total = 60 + (rec.type === 'text' ? 6 : 5) * 46 + 20;
   if (top + total > innerHeight - 10) top = Math.max(10, innerHeight - total - 10);
   ctx.style.left = left + 'px'; ctx.style.top = top + 'px';
   wrap.addEventListener('selectstart', (e) => e.preventDefault());
@@ -904,8 +935,50 @@ function showMsgMenu(rec, el) {
   wrap.append(ctx); document.body.append(wrap);
   requestAnimationFrame(() => wrap.classList.add('in'));
 }
+// ---- pin / forward
+async function setPin(rec, on = !rec.pinned, remote = false) {
+  rec.pinned = !!on || undefined; if (!rec.pinned) delete rec.pinned;
+  await db.msgPut(rec); updateRow(rec); renderPinBar();
+  if (!remote) sendCtrl(rec.conv, { op: 'pin', id: rec.id, on: !!on });
+}
+let pinIdx = 0;
+function renderPinBar() {
+  if (!V.msgsEl) return;
+  let bar = V.msgsEl.querySelector('.pinbar');
+  const pins = [...V.recs.values()].filter((r) => r.pinned).sort((a, b) => a.ts - b.ts);
+  if (!pins.length) { bar && bar.remove(); return; }
+  pinIdx = ((pinIdx % pins.length) + pins.length) % pins.length;
+  const r = pins[pinIdx];
+  if (!bar) { bar = h('button', { type: 'button', class: 'pinbar glass' }); V.msgsEl.prepend(bar); }
+  bar.onclick = () => {
+    const row = V.msgsEl.querySelector(`.row[data-id="${r.id}"]`);
+    if (row) { row.scrollIntoView({ block: 'center', behavior: 'smooth' }); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1200); }
+    pinIdx = (pinIdx + 1) % pins.length; setTimeout(renderPinBar, 300);
+  };
+  bar.replaceChildren(h('span', { html: ic.pushpin }), h('span', { class: 'ptxt' }, snipOf(r) || 'Message'), pins.length > 1 && h('span', { class: 'pcnt' }, `${pinIdx + 1}/${pins.length}`));
+}
+function openForward(rec) {
+  const items = sideItems().filter((u) => !isRoom(u.username));
+  const sh = openSheet('Forward to…', h('div', { class: 'list' }, items.map((u) => h('button', { class: 'item', onclick: async () => { sh.close(); await forwardTo(rec, u.username); } },
+    h('div', { class: 'avwrap' }, avatarEl(u, 44)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username)))))), { center: true });
+}
+async function forwardTo(rec, conv) {
+  if (S.me.isAdmin && !isMx(conv) && !(await db.keyGet(conv))) return toast('Enter their password first (open that chat)');
+  const base = { id: newId(), conv, mine: true, ts: Date.now(), status: 'sending', liked_by: {} };
+  try {
+    if (rec.type === 'text') await addOutgoing({ ...base, type: 'text', text: rec.text });
+    else if (rec.type === 'gif') await addOutgoing({ ...base, type: 'gif', kind: rec.kind, url: rec.url, thumb: rec.thumb, w: rec.w, h: rec.h, title: rec.title });
+    else if (rec.type === 'loc') await addOutgoing({ ...base, type: 'loc', lat: rec.lat, lon: rec.lon, acc: rec.acc });
+    else if (rec.type === 'media') {
+      const blob = await db.blobGet(rec.id);
+      if (!blob) return toast('That file is no longer on this device');
+      await sendMedia(rec.kind, blob, { name: rec.name, w: rec.w, h: rec.h, dur: rec.dur, mime: rec.mime, conv });
+    } else return toast('Cannot forward this');
+    toast('Forwarded');
+  } catch { toast('Could not forward'); }
+}
 async function setReaction(rec, emoji) {
-  const role = S.me.isAdmin ? 'a' : 'u';
+  const role = roleOf(rec.conv);
   rec.liked_by = rec.liked_by || {};
   const next = rec.liked_by[role] === emoji ? null : emoji;
   if (next) rec.liked_by[role] = next; else delete rec.liked_by[role];
@@ -941,7 +1014,7 @@ function buildComposer() {
     taiItem);
   setTaiLabel(); syncP2pItem();
   inputEl = h('textarea', { rows: 1, placeholder: textAsImage ? 'Message (sent as image)' : 'Message', enterkeyhint: 'send', autocapitalize: 'sentences' });
-  inputEl.addEventListener('input', () => { autoGrow(); syncSend(); });
+  inputEl.addEventListener('input', () => { autoGrow(); syncSend(); if (menuEl && menuEl.classList.contains('open')) menuEl.classList.remove('open'); });
   inputEl.addEventListener('focus', closeDrawer);
   // Enter sends on desktop; the on-screen private keyboard sends a synthetic (untrusted) Enter, which also sends.
   inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && (!isTouch || !e.isTrusted)) { e.preventDefault(); sendText(); } });
@@ -1031,7 +1104,7 @@ async function addOutgoing(rec) {
 }
 // The admin can only write to users whose key is on this device.
 async function ensureKey() {
-  if (!S.me.isAdmin || (await db.keyGet(V.conv))) return true;
+  if (!S.me.isAdmin || isMx(V.conv) || (await db.keyGet(V.conv))) return true;
   openExistingSheet(V.conv);
   return false;
 }
@@ -1223,7 +1296,7 @@ async function flushOutbox() {
   if (!S.me || !getCreds()) return;
   const q = (await db.kvGet('ctrlq')) || [];
   if (q.length) { await db.kvSet('ctrlq', []); for (const c of q) { try { await api.send(c); } catch (e) { if (e.status === 0) { const k = (await db.kvGet('ctrlq')) || []; k.push(c); await db.kvSet('ctrlq', k); } } } }
-  const convs = S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username, ...Object.keys(mxRooms).map((id) => MX + id)];
+  const convs = [...(S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username]), ...Object.keys(mxRooms).map((id) => MX + id)];
   for (const c of convs) for (const r of await db.msgsByConv(c, 40)) if (r.mine && r.status === 'sending') transmit(r);
 }
 
@@ -1294,6 +1367,7 @@ async function processIncoming(m) {
     const r = await db.msgGet(p.id);
     if (r && r.conv === m.conv) {
       if (p.op === 'react') { r.liked_by = r.liked_by || {}; if (p.emoji) r.liked_by[peerRole] = String(p.emoji).slice(0, 8); else delete r.liked_by[peerRole]; await db.msgPut(r); if (V.conv === m.conv) updateRow(r); }
+      else if (p.op === 'pin') { r.pinned = p.on ? true : undefined; if (!r.pinned) delete r.pinned; await db.msgPut(r); if (V.conv === m.conv) { updateRow(r); renderPinBar(); } }
       else if (p.op === 'del' && (echo ? r.mine : !r.mine)) { await db.msgDelete(p.id); await db.blobDel(p.id); if (V.conv === m.conv) removeRow(p.id); renderSidebar(); }
     } else if (!r && p.op === 'del' && !echo) await tombAdd(m.conv + ':' + String(p.id)); // delete arrived before the message itself
     return true;
@@ -1487,6 +1561,7 @@ const BGS = [['aurora', 'Aurora'], ['dots', 'Dots'], ['grid', 'Grid'], ['waves',
 const RETENTION = [[0, 'Forever'], [1, '1 day'], [7, '7 days'], [30, '30 days'], [90, '90 days'], [365, '1 year']];
 
 function openSettings() {
+  hideKeyboard();
   const body = h('div', {});
   const sh = openSheet('Settings', body);
   const render = () => {
@@ -1816,7 +1891,8 @@ const mxRoomOf = (c) => c.slice(MX.length);
 const mx = createMatrix({ load: () => db.kvGet('matrix'), save: (v) => (v ? db.kvSet('matrix', v) : db.kvDel('matrix')) });
 let mxRooms = {}, mxInvites = {}, mxState = 'off';
 const mxSave = () => Promise.all([db.kvSet('mxrooms', mxRooms), db.kvSet('mxinvites', mxInvites)]);
-const mxEnabled = () => !!S.me && !S.me.isAdmin && !isRoom(S.me.username);
+const mxEnabled = () => !!S.me && !isRoom(S.me.username);
+const roleOf = (conv) => (isMx(conv) ? 'u' : S.me.isAdmin ? 'a' : 'u'); // my side in liked_by / pins
 const mxKey = (roomId) => db.keyGet(MX + roomId);
 
 async function mxStart() {
@@ -1882,6 +1958,7 @@ async function mxIncoming(roomId, ev, initial) {
     if (r && r.conv === conv) {
       const role = mine ? 'u' : 'a';
       if (p.op === 'react') { r.liked_by = r.liked_by || {}; if (p.emoji) r.liked_by[role] = String(p.emoji).slice(0, 8); else delete r.liked_by[role]; await db.msgPut(r); if (V.conv === conv) updateRow(r); }
+      else if (p.op === 'pin') { r.pinned = p.on ? true : undefined; if (!r.pinned) delete r.pinned; await db.msgPut(r); if (V.conv === conv) { updateRow(r); renderPinBar(); } }
       else if (p.op === 'del' && (mine ? r.mine : !r.mine)) { await db.msgDelete(r.id); await db.blobDel(r.id); if (V.conv === conv) removeRow(r.id); }
     } else if (!r && p.op === 'del' && !mine) await tombAdd(conv + ':' + String(p.id));
     return;
@@ -2001,9 +2078,9 @@ function openMatrixLogin(then) {
     hs, un, pw, err, btn), { center: true });
   un.focus();
 }
-function openMatrixNew() {
-  if (!mx.account()) return openMatrixLogin(openMatrixNew);
-  const who = h('input', { class: 'input', placeholder: '@friend:matrix.org', autocomplete: 'off' });
+function openMatrixNew(prefill) {
+  if (!mx.account()) return openMatrixLogin(() => openMatrixNew(prefill));
+  const who = h('input', { class: 'input', placeholder: '@friend:matrix.org', autocomplete: 'off', value: typeof prefill === 'string' ? prefill : '' });
   const pw = h('input', { class: 'input', type: 'password', placeholder: 'Chat password (optional, share it with them)' });
   const err = h('div', { class: 'err' });
   const btn = h('button', { class: 'btn', type: 'submit' }, 'Start chat');
@@ -2056,6 +2133,8 @@ function popMenu(anchor, items) {
 function sideMenu(e) {
   popMenu(e.currentTarget, [
     S.conv && !isNarrow() && [ic.search, 'Search in chat', openSearch],
+    [ic.qr, 'Share profile', openShareProfile],
+    [ic.qr, 'Scan QR', openScanQr],
     [ic.gear, 'Settings', openSettings]]);
 }
 const isNarrow = () => matchMedia('(max-width: 820px)').matches;
@@ -2064,9 +2143,9 @@ function chatMenu(e, conv) {
     [ic.search, 'Search in chat', openSearch],
     [ic.image, 'Shared media', () => openMediaPanel()],
     isMx(conv) && [ic.lock || ic.gear, 'Chat password', () => openMxPassword(mxRoomOf(conv))],
-    !S.me.isAdmin && [ic.close, isMx(conv) ? 'Delete chat' : 'Clear chat', () => (isMx(conv) ? mxDeleteChat(conv) : clearLocalChat(conv))],
+    (!S.me.isAdmin || isMx(conv)) && [ic.close, isMx(conv) ? 'Delete chat' : 'Clear chat', () => (isMx(conv) ? mxDeleteChat(conv) : clearLocalChat(conv))],
     !isMx(conv) && [muteText(conv) ? ic.bellOff : ic.bell, muteText(conv) ? 'Muted · change' : 'Mute notifications', () => openMuteSheet(conv)],
-    S.me.isAdmin && [ic.dotsV, 'Chat options', () => openChatMenu(conv)],
+    S.me.isAdmin && !isMx(conv) && [ic.dotsV, 'Chat options', () => openChatMenu(conv)],
     [ic.gear, 'Settings', openSettings]]);
 }
 
@@ -2236,9 +2315,53 @@ function longPress(el, fn) {
 }
 function itemMenu(u) {
   const conv = u.username;
-  if (S.me.isAdmin) return openChatMenu(conv);
   if (isMx(conv)) return openMxChatMenu(conv);
-  const sh = openSheet(u.displayName || 'Chat', h('div', {}, h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); clearLocalChat(conv); } }, 'Clear chat')), { center: true });
+  if (S.me.isAdmin) return openChatMenu(conv);
+  const sh = openSheet(u.displayName || 'Chat', h('div', {},
+    h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); clearLocalChat(conv); } }, 'Clear chat'),
+    mxEnabled() && h('button', { class: 'btn danger', style: { width: '100%', marginTop: '10px' }, onclick: () => { sh.close(); removeOwnerChat(); } }, 'Remove chat')), { center: true });
+}
+async function removeOwnerChat() {
+  if (!confirm('Remove this chat from your list? Add it back any time with + → Intersect server and its address.')) return;
+  S.settings.hideOwner = true; await saveSettings();
+  if (S.conv === S.me.username) closeChat();
+  renderSidebar(); toast('Chat removed');
+}
+// "+" for normal users: pick the network first.
+function openAddChat() {
+  const go = (fn) => () => { sh.close(); fn(); };
+  const sh = openSheet('Add chat', h('div', { class: 'add-list' },
+    h('button', { class: 'btn', style: { width: '100%' }, onclick: go(openMatrixNew) }, 'Matrix user'),
+    h('button', { class: 'btn', style: { width: '100%' }, onclick: go(() => openServerSheet()) }, 'Intersect user'),
+    S.me.isAdmin && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openUserSheet()) }, 'Create user'),
+    S.me.isAdmin && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openExistingSheet()) }, 'Add existing user to this device')), { center: true });
+}
+const normServer = (v) => { v = String(v || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase(); const i = v.lastIndexOf(':'); return i > 0 && !/^\d+$/.test(v.slice(i + 1)) ? v.slice(i + 1) : v; }; // "user:server" or just "server"
+// Connect to an Intersect server by address. Same server as this page: just show its chat again. Another server: the app lives
+// on that server's address, so we verify it and open it there (you log in with your account on that server).
+function openServerSheet(prefill) {
+  const addr = h('input', { class: 'input', placeholder: 'username:server, e.g. anna:chat.example.workers.dev', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', value: typeof prefill === 'string' ? prefill : '' });
+  const err = h('div', { class: 'err' });
+  const btn = h('button', { class: 'btn', type: 'submit' }, 'Connect');
+  const sh = openSheet('Intersect server', h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = '';
+    const host = normServer(addr.value);
+    if (!host) return (err.textContent = 'Enter the server address.');
+    btn.disabled = true; btn.textContent = 'Checking…';
+    try {
+      if (host === location.host.toLowerCase()) {
+        sh.close(); if (S.me.isAdmin) return toast('That is this server'); S.settings.hideOwner = false; await saveSettings(); renderSidebar(); toast('Chat added'); return;
+      }
+      const c = await fetch(`https://${host}/api/config`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+      if (!c || c.app !== 'intersect') throw new Error('That address is not an Intersect server.');
+      sh.close();
+      const go = openSheet('Open ' + host, h('div', {},
+        h('p', {}, 'The app switches to that server’s address, where you log in with your account there. Your chats on this server stay here, and you can come back any time.'),
+        h('button', { class: 'btn', style: { width: '100%' }, onclick: () => { location.href = `https://${host}/`; } }, 'Open and log in'),
+        h('button', { class: 'btn ghost', style: { width: '100%', marginTop: '10px' }, onclick: () => go.close() }, 'Cancel')), { center: true });
+    } catch (ex) { err.textContent = ex.message || 'Could not reach that server.'; btn.disabled = false; btn.textContent = 'Connect'; }
+  } }, h('p', { class: 'muted' }, 'Enter the address of an Intersect server. Use this server’s own address to bring back a chat you removed.'), addr, err, btn), { center: true });
+  addr.focus();
 }
 async function clearLocalChat(conv) {
   if (!confirm('Delete all messages of this chat from this device?')) return;
@@ -2256,6 +2379,60 @@ async function mxDeleteChat(conv) {
   renderSidebar(); toast('Chat deleted');
 }
 
+
+// ======================================================= share profile / scan QR
+async function qrSvg(text) {
+  const { default: qrcode } = await import('./vendor/qrcode.mjs');
+  const q = qrcode(0, 'M'); q.addData(text); q.make();
+  return q.createSvgTag({ cellSize: 6, margin: 3, scalable: true });
+}
+function openShareProfile() {
+  const ids = [[`${S.me.username}:${location.host}`, 'Intersect']];
+  const acc = mx.account(); if (acc) ids.push([acc.userId, 'Matrix']);
+  const box = h('div', { class: 'qr-box' }), label = h('div', { class: 'qr-id' });
+  const show = async (i) => { const [id] = ids[i]; label.textContent = id; box.innerHTML = await qrSvg(id); };
+  const tabs = ids.length > 1 && h('div', { class: 'seg' }, ids.map(([, n], i) => h('button', { class: i ? '' : 'on', onclick: (e) => { tabs.querySelectorAll('button').forEach((b) => b.classList.remove('on')); e.currentTarget.classList.add('on'); show(i); } }, n)));
+  const sh = openSheet('Share profile', h('div', { class: 'qr-wrap' }, tabs, box, label,
+    h('p', { class: 'muted', style: { textAlign: 'center' } }, 'Ask them to scan this with “Scan QR” in the chat list menu.'),
+    h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => { const id = label.textContent; if (navigator.share) navigator.share({ text: id }).catch(() => {}); else navigator.clipboard && navigator.clipboard.writeText(id).then(() => toast('Copied')); } }, navigator.share ? 'Share as text' : 'Copy')), { center: true });
+  show(0);
+}
+function handleScanned(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (/^@[^:\s]+:[^\s]+$/.test(t)) { if (!mxEnabled()) return false; openMatrixNew(t); return true; }
+  if (/^[^\s:@]+:[^\s:@/]+\.[^\s]+$|^[^\s:@/]+\.[^\s]+$/.test(t.replace(/^https?:\/\//i, ''))) { openServerSheet(t); return true; }
+  return false;
+}
+function openScanQr() {
+  const video = h('video', { class: 'qr-video', playsinline: true, muted: true, autoplay: true });
+  const manual = h('input', { class: 'input', placeholder: 'or type @user:matrix.org / username:server', autocapitalize: 'none', spellcheck: 'false' });
+  const note = h('div', { class: 'muted', style: { textAlign: 'center', margin: '6px 0' } }, 'Point the camera at their QR code.');
+  let stream, stop = false;
+  const done = () => { stop = true; try { stream && stream.getTracks().forEach((t) => t.stop()); } catch {} };
+  const sh = openSheet('Scan QR', h('div', {}, video, note, h('form', { onsubmit: (e) => { e.preventDefault(); if (handleScanned(manual.value)) { done(); sh.close(); } else note.textContent = 'Not a valid address.'; } }, manual)), { center: true, onClose: done });
+  (async () => {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } } });
+      video.srcObject = stream; await video.play();
+      let det = null;
+      if ('BarcodeDetector' in window) { try { det = new BarcodeDetector({ formats: ['qr_code'] }); } catch {} }
+      if (!det) await new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = '/js/vendor/jsQR.js'; sc.onload = res; sc.onerror = rej; document.head.append(sc); });
+      const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
+      const tick = async () => {
+        if (stop) return;
+        let text = '';
+        try {
+          if (det) { const r = await det.detect(video); text = r[0] ? r[0].rawValue : ''; }
+          else if (video.videoWidth) { const k = Math.min(1, 480 / video.videoWidth); cv.width = video.videoWidth * k; cv.height = video.videoHeight * k; cx.drawImage(video, 0, 0, cv.width, cv.height); const r = window.jsQR(cx.getImageData(0, 0, cv.width, cv.height).data, cv.width, cv.height); text = r ? r.data : ''; }
+        } catch {}
+        if (text) { if (handleScanned(text)) { done(); sh.close(); return; } note.textContent = 'That QR code is not a chat address.'; }
+        setTimeout(tick, 250);
+      };
+      tick();
+    } catch { note.textContent = 'Camera not available. Type the address below instead.'; }
+  })();
+}
 
 // ======================================================= reply to a message
 const snipOf = (r) => r.type === 'text' ? r.text.replace(/\s+/g, ' ').slice(0, 80)

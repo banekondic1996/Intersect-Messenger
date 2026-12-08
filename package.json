@@ -8,7 +8,8 @@
     "deploy": "wrangler deploy",
     "db:init": "wrangler d1 execute intersect --remote --file=schema.sql",
     "db:init:local": "wrangler d1 execute intersect --local --file=schema.sql",
-    "vapid": "node scripts/gen-vapid.mjs"
+    "vapid": "node scripts/gen-vapid.mjs",
+    "schema": "node scripts/gen-schema.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

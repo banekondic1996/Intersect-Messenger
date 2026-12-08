@@ -10,7 +10,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "intersect"
-database_id = "REPLACE_WITH_ID_FROM_wrangler_d1_create"
+# database_id is created automatically by "Deploy to Cloudflare" (or by `wrangler deploy` on wrangler >= 4.45); no manual step
 
 [[r2_buckets]]
 binding = "MEDIA"
@@ -31,5 +31,5 @@ crons = ["17 3 * * *"]
 
 [vars]
 VAPID_SUBJECT = "mailto:you@example.com"
-# Paste the public key printed by `node scripts/gen-vapid.mjs`
-VAPID_PUBLIC = "REPLACE_WITH_VAPID_PUBLIC_KEY"
+# Web Push keys are generated automatically on first start and kept in D1. To use your own instead, set VAPID_PUBLIC here
+# and the VAPID_PRIVATE_JWK secret (see scripts/gen-vapid.mjs).

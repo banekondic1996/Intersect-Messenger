@@ -69,3 +69,9 @@ CREATE TABLE IF NOT EXISTS echoes (
   r2_key     TEXT,
   created_at INTEGER NOT NULL
 );
+
+-- Small server-side key/value store (auto-generated Web Push keys live here when no VAPID secret is set).
+CREATE TABLE IF NOT EXISTS kv (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);

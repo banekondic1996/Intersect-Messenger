@@ -193,6 +193,11 @@ export function resetKeyboardFocus() {
 
 // While the private keyboard is up, tapping anything except the chat background (or another input) must not take the
 // focus away from the text field — so the emoji window, buttons and menus work without the keyboard closing.
+// A tap on the chat while the attach menu / emoji drawer is open only closes that panel; the keyboard stays until the next tap.
+document.addEventListener('pointerdown', (e) => {
+  const t = e.target, f = document.activeElement;
+  if (t && t.closest && t.closest('.msgs') && f && isField(f) && document.querySelector('.menu.open, .drawer.open')) e.preventDefault();
+}, true);
 document.addEventListener('pointerdown', (e) => {
   if (!cfg.vkb) return;
   const f = document.activeElement;
