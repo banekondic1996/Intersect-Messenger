@@ -1,6 +1,6 @@
 # <img width="48" height="48" alt="icon-48" src="https://github.com/user-attachments/assets/e81c1df6-8b89-4247-ac2e-3556e5c39ff3" /> Intersect Messenger
 
-Private chat PWA web app</br>
+Private chat PWA web app (self hosted with Matrix protocol support)</br>
 Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (real-time pings) · Web Push.</br>
 With Matrix protocol support and soon ability to deploy own Intersect server with 1 click deploy to Cloudflare,</br>
 and ability to add users from other servers.</br></br>
