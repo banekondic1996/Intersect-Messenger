@@ -1,9 +1,9 @@
 // Service worker: offline app shell + Web Push (payload-less pushes, so the push service never sees content).
 // Push works while the app is closed / swiped away: the browser wakes this worker, not the page.
-const VERSION = 'v6';
+const VERSION = 'v16';
 const SHELL = [
   '/', '/index.html', '/style.css', '/manifest.webmanifest',
-  '/js/app.js', '/js/ui.js', '/js/db.js', '/js/api.js', '/js/crypto.js', '/js/media.js', '/js/vkb.js', '/js/rtc.js',
+  '/js/app.js', '/js/ui.js', '/js/db.js', '/js/api.js', '/js/crypto.js', '/js/media.js', '/js/vkb.js', '/js/rtc.js', '/js/matrix.js',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',
 ];
 
@@ -18,9 +18,28 @@ self.addEventListener('activate', (e) => {
 });
 
 // Network-first for the shell (so updates show up), cache fallback offline. Never touch /api.
+// Share target: other apps hand us text/files with a POST. Park them in the cache and open the app, which asks who to send them to.
+async function takeShare(req) {
+  try {
+    const f = await req.formData();
+    const c = await caches.open('intersect-share');
+    for (const k of await c.keys()) await c.delete(k);
+    const meta = { title: String(f.get('title') || ''), text: String(f.get('text') || ''), url: String(f.get('url') || ''), files: [] };
+    let i = 0;
+    for (const file of f.getAll('files')) {
+      if (!(file instanceof File)) continue;
+      await c.put('/shared/' + i, new Response(file, { headers: { 'content-type': file.type || 'application/octet-stream', 'x-name': encodeURIComponent(file.name || 'file') } }));
+      meta.files.push(i++);
+    }
+    await c.put('/shared/meta', new Response(JSON.stringify(meta), { headers: { 'content-type': 'application/json' } }));
+  } catch {}
+  return Response.redirect('/?shared=1', 303);
+}
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
+  if (req.method === 'POST' && url.origin === location.origin && url.pathname === '/share-target') return e.respondWith(takeShare(req));
   if (req.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
   e.respondWith(
     fetch(req)

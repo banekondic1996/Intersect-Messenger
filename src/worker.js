@@ -44,14 +44,59 @@ async function authCheck(env, u, a) {
   if (!USER_RE.test(u) || !/^[0-9a-f]{64}$/.test(a)) return { status: 401 };
   const row = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(u).first();
   if (!row) return { status: 404 };
-  if (!safeEqual(await sha256hex(a), row.verifier)) return { status: 401 };
+  const vh = await sha256hex(a);
+  if (!safeEqual(vh, row.verifier)) {
+    const t = await env.DB.prepare('SELECT 1 FROM tokens WHERE username = ? AND verifier = ?').bind(u, vh).first(); // Google sign-in session
+    if (!t) return { status: 401 };
+  }
   return { user: row };
 }
 async function getAdminName(env) {
   const r = await env.DB.prepare('SELECT username FROM users WHERE is_admin = 1 LIMIT 1').first();
   return r ? r.username : null;
 }
+async function googleFlags(env, u) {
+  const g = await env.DB.prepare('SELECT pw_set FROM google_ids WHERE username = ?').bind(u).first();
+  return g ? { google: true, pwSet: !!g.pw_set } : {};
+}
 const publicProfile = (r) => (r ? { username: r.username, displayName: r.display_name || r.username, avatar: r.avatar || null } : null);
+
+// ---------- Google sign-in (ID token verified against Google's public keys) ----------
+let jwksCache = { at: 0, keys: null };
+async function googleKeys(env, force) {
+  if (!force && jwksCache.keys && Date.now() - jwksCache.at < 3600e3) return jwksCache.keys;
+  const r = await fetch(env.GOOGLE_JWKS_URL || 'https://www.googleapis.com/oauth2/v3/certs');
+  if (!r.ok) throw new Error('jwks');
+  jwksCache = { at: Date.now(), keys: (await r.json()).keys || [] };
+  return jwksCache.keys;
+}
+const b64uBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '=')), (c) => c.charCodeAt(0));
+const b64uJson = (s) => JSON.parse(new TextDecoder().decode(b64uBytes(s)));
+async function verifyGoogleToken(env, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) throw new Error('format');
+  const header = b64uJson(parts[0]);
+  if (header.alg !== 'RS256') throw new Error('alg');
+  let jwk = (await googleKeys(env)).find((k) => k.kid === header.kid);
+  if (!jwk) jwk = (await googleKeys(env, true)).find((k) => k.kid === header.kid);
+  if (!jwk) throw new Error('kid');
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  if (!(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64uBytes(parts[2]), enc.encode(parts[0] + '.' + parts[1])))) throw new Error('signature');
+  const c = b64uJson(parts[1]);
+  if (!['accounts.google.com', 'https://accounts.google.com'].includes(c.iss)) throw new Error('iss');
+  if (!env.GOOGLE_CLIENT_ID || c.aud !== env.GOOGLE_CLIENT_ID) throw new Error('aud');
+  if (!(c.exp * 1000 > Date.now()) || !c.sub) throw new Error('exp');
+  if (c.email_verified === false) throw new Error('email');
+  return c;
+}
+const fold = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function googleUsername(c) {
+  let base = fold(c.given_name) + fold(c.family_name);
+  if (!base) base = fold(c.name);
+  if (!base) base = 'user';
+  return base.slice(0, 16) + String(100 + (crypto.getRandomValues(new Uint32Array(1))[0] % 9900));
+}
+const randHex = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
 
 // ---------- Web Push ----------
 async function pushAll(env, username, { respectMute = true, conv = '*' } = {}) {
@@ -94,6 +139,38 @@ async function handleApi(request, env, ctx) {
   const path = url.pathname;
   const method = request.method;
 
+  // Public settings the login screen needs
+  if (path === '/api/config' && method === 'GET') {
+    const g = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(ROOM).first();
+    return json({ google: env.GOOGLE_CLIENT_ID || null, guest: !!g });
+  }
+
+  // Sign in with Google: verifies the ID token, creates the account on first use, returns a server-issued token.
+  if (path === '/api/auth/google' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    let c;
+    try { c = await verifyGoogleToken(env, b.credential); } catch (e) { return err(401, 'bad_google_token'); }
+    let gid = await env.DB.prepare('SELECT username, pw_set FROM google_ids WHERE sub = ?').bind(c.sub).first();
+    let created = false;
+    if (!gid) {
+      const display = String(c.name || [c.given_name, c.family_name].filter(Boolean).join(' ') || '').trim().slice(0, 40);
+      for (let i = 0; i < 10 && !gid; i++) {
+        const u = googleUsername(c);
+        if (u === ROOM || !USER_RE.test(u) || (await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(u).first())) continue;
+        // the account's password is a random secret nobody knows: only Google sign-in (token below) can open it until a chat password is set
+        await env.DB.batch([
+          env.DB.prepare('INSERT INTO users (username, is_admin, verifier, display_name, created_at) VALUES (?, 0, ?, ?, ?)').bind(u, await sha256hex(randHex(32)), display || u, Date.now()),
+          env.DB.prepare('INSERT INTO google_ids (sub, username, pw_set) VALUES (?, ?, 0)').bind(c.sub, u),
+        ]);
+        gid = { username: u, pw_set: 0 }; created = true;
+      }
+      if (!gid) return err(500, 'username');
+    }
+    const token = randHex(32);
+    await env.DB.prepare('INSERT INTO tokens (username, verifier, created_at) VALUES (?, ?, ?)').bind(gid.username, await sha256hex(token), Date.now()).run();
+    return json({ username: gid.username, token, pwSet: !!gid.pw_set, created });
+  }
+
   // One-time owner setup
   if (path === '/api/setup' && method === 'POST') {
     const b = await request.json().catch(() => ({}));
@@ -125,7 +202,7 @@ async function handleApi(request, env, ctx) {
   if (path === '/api/me' && method === 'GET') {
     const admin = isAdmin ? me : await env.DB.prepare('SELECT * FROM users WHERE is_admin = 1').first();
     return json({
-      me: { ...publicProfile(me), isAdmin },
+      me: { ...publicProfile(me), isAdmin, ...(await googleFlags(env, me.username)) },
       peer: isAdmin ? null : publicProfile(admin),
       vapid: env.VAPID_PUBLIC || null,
       klipy: !!env.KLIPY_KEY,
@@ -149,8 +226,8 @@ async function handleApi(request, env, ctx) {
   if (path === '/api/admin/users') {
     if (!isAdmin) return err(403, 'admin_only');
     if (method === 'GET') {
-      const { results } = await env.DB.prepare('SELECT username, display_name, avatar, created_at FROM users WHERE is_admin = 0 ORDER BY created_at DESC').all();
-      return json({ users: results.map((r) => ({ username: r.username, displayName: r.display_name || r.username, avatar: r.avatar, createdAt: r.created_at })) });
+      const { results } = await env.DB.prepare('SELECT u.username, u.display_name, u.avatar, u.created_at, g.pw_set AS gpw FROM users u LEFT JOIN google_ids g ON g.username = u.username WHERE u.is_admin = 0 ORDER BY u.created_at DESC').all();
+      return json({ users: results.map((r) => ({ username: r.username, displayName: r.display_name || r.username, avatar: r.avatar, createdAt: r.created_at, ...(r.gpw === null ? {} : { google: true, defaultPw: !r.gpw }) })) });
     }
     if (method === 'POST' || method === 'PUT') {
       const b = await request.json().catch(() => ({}));
@@ -196,8 +273,11 @@ async function handleApi(request, env, ctx) {
     await env.DB.batch([
       env.DB.prepare('DELETE FROM acks WHERE msg_id IN (SELECT id FROM messages WHERE conv = ?)').bind(u),
       env.DB.prepare('DELETE FROM messages WHERE conv = ?').bind(u),
+      env.DB.prepare('DELETE FROM echoes WHERE conv = ?').bind(u),
       env.DB.prepare('DELETE FROM push_subs WHERE username = ?').bind(u),
       env.DB.prepare('DELETE FROM mutes WHERE owner = ? OR conv = ?').bind(u, u),
+      env.DB.prepare('DELETE FROM tokens WHERE username = ?').bind(u),
+      env.DB.prepare('DELETE FROM google_ids WHERE username = ?').bind(u),
       env.DB.prepare('DELETE FROM users WHERE username = ?').bind(u),
     ]);
     return json({ ok: true });
@@ -223,7 +303,20 @@ async function handleApi(request, env, ctx) {
       .bind(id, conv, isAdmin ? 1 : 0, body, r2Key, Date.now()).run();
     if (res.meta.changes) {
       if (isRoom) await env.DB.prepare('INSERT OR IGNORE INTO acks (device, msg_id) VALUES (?, ?)').bind(dev, id).run(); // the sender already has it
+      let echoed = false;
+      if (isAdmin && DEVICE_RE.test(dev)) {
+        // Mirror the admin's own message to the admin's other devices (phone <-> PC). The sending device already has it.
+        const other = await env.DB.prepare('SELECT 1 FROM devices WHERE username = ? AND id != ? AND last_seen > ? LIMIT 1').bind(me.username, dev, Date.now() - ACTIVE_DEVICE_MS).first();
+        if (other) {
+          await env.DB.batch([
+            env.DB.prepare('INSERT OR IGNORE INTO echoes (id, conv, body, r2_key, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, conv, body, r2Key, Date.now()),
+            env.DB.prepare('INSERT OR IGNORE INTO acks (device, msg_id) VALUES (?, ?)').bind(dev, id),
+          ]);
+          echoed = true;
+        }
+      }
       const recipient = isAdmin ? conv : await getAdminName(env);
+      if (echoed) ctx.waitUntil(ping(env, [me.username]));
       if (recipient) {
         ctx.waitUntil(Promise.all([ping(env, isRoom ? [recipient, ROOM] : [recipient]), pushTo(env, recipient, conv)]));
       }
@@ -236,23 +329,26 @@ async function handleApi(request, env, ctx) {
     if (isAdmin) {
       const dev = request.headers.get('X-Device') || '';
       if (!DEVICE_RE.test(dev)) return err(400, 'device');
-      await env.DB.prepare('INSERT INTO devices (id, username, last_seen) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, username = excluded.username')
+      await env.DB.prepare('INSERT INTO devices (id, username, last_seen) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, username = excluded.username WHERE devices.last_seen < excluded.last_seen - 3600000 OR devices.username != excluded.username') // at most one write per device per hour (ACTIVE_DEVICE_MS is 30 days)
         .bind(dev, me.username, Date.now()).run();
       // convs this device has no key for are skipped so they can't starve the queue
       const ex = (url.searchParams.get('exclude') || '').split(',').filter((c) => USER_RE.test(c)).slice(0, 50);
       const exSql = ex.length ? ` AND conv NOT IN (${ex.map(() => '?').join(',')})` : '';
-      q = env.DB.prepare(`SELECT id, conv, body, r2_key, created_at FROM messages WHERE from_admin = 0 AND id NOT IN (SELECT msg_id FROM acks WHERE device = ?)${exSql} ORDER BY created_at ASC LIMIT 50`).bind(dev, ...ex);
+      const exE = ex.length ? ` AND conv NOT IN (${ex.map(() => '?').join(',')})` : '';
+      q = env.DB.prepare(`SELECT id, conv, body, r2_key, created_at, 0 AS echo FROM messages WHERE from_admin = 0 AND id NOT IN (SELECT msg_id FROM acks WHERE device = ?)${exSql}
+        UNION ALL SELECT id, conv, body, r2_key, created_at, 1 AS echo FROM echoes WHERE id NOT IN (SELECT msg_id FROM acks WHERE device = ?)${exE}
+        ORDER BY created_at ASC LIMIT 50`).bind(dev, ...ex, dev, ...ex);
     } else if (me.username === ROOM) {
       const dev = request.headers.get('X-Device') || '';
       if (!DEVICE_RE.test(dev)) return err(400, 'device');
-      await env.DB.prepare('INSERT INTO devices (id, username, last_seen) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, username = excluded.username')
+      await env.DB.prepare('INSERT INTO devices (id, username, last_seen) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, username = excluded.username WHERE devices.last_seen < excluded.last_seen - 3600000 OR devices.username != excluded.username') // at most one write per device per hour (ACTIVE_DEVICE_MS is 30 days)
         .bind(dev, me.username, Date.now()).run();
       q = env.DB.prepare('SELECT id, conv, body, r2_key, created_at FROM messages WHERE conv = ? AND id NOT IN (SELECT msg_id FROM acks WHERE device = ?) ORDER BY created_at ASC LIMIT 50').bind(ROOM, dev);
     } else {
       q = env.DB.prepare('SELECT id, conv, body, r2_key, created_at FROM messages WHERE conv = ? AND from_admin = 1 ORDER BY created_at ASC LIMIT 50').bind(me.username);
     }
     const { results } = await q.all();
-    return json({ messages: results.map((m) => ({ id: m.id, conv: m.conv, body: m.body, media: !!m.r2_key, createdAt: m.created_at })) });
+    return json({ messages: results.map((m) => ({ id: m.id, conv: m.conv, body: m.body, media: !!m.r2_key, createdAt: m.created_at, ...(m.echo ? { echo: true } : {}) })) });
   }
 
   if (path === '/api/ack' && method === 'POST') {
@@ -263,6 +359,21 @@ async function handleApi(request, env, ctx) {
     if (isAdmin || me.username === ROOM) {
       const dev = request.headers.get('X-Device') || '';
       if (!DEVICE_RE.test(dev)) return err(400, 'device');
+      if (isAdmin) {
+        const { results: ech } = await env.DB.prepare(`SELECT id FROM echoes WHERE id IN (${marks})`).bind(...ids).all();
+        if (ech.length) {
+          await env.DB.batch(ech.map((r) => env.DB.prepare('INSERT OR IGNORE INTO acks (device, msg_id) VALUES (?, ?)').bind(dev, r.id)));
+          for (const r of ech) {
+            const waitingE = await env.DB.prepare('SELECT 1 FROM devices d WHERE d.username = ? AND d.last_seen > ? AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.device = d.id AND a.msg_id = ?) LIMIT 1')
+              .bind(me.username, Date.now() - ACTIVE_DEVICE_MS, r.id).first();
+            if (waitingE) continue;
+            const e = await env.DB.prepare('SELECT r2_key FROM echoes WHERE id = ?').bind(r.id).first();
+            const orig = await env.DB.prepare('SELECT 1 FROM messages WHERE id = ?').bind(r.id).first();
+            if (e && e.r2_key && !orig) await env.MEDIA.delete(e.r2_key);
+            await env.DB.batch([env.DB.prepare('DELETE FROM echoes WHERE id = ?').bind(r.id), ...(orig ? [] : [env.DB.prepare('DELETE FROM acks WHERE msg_id = ?').bind(r.id)])]);
+          }
+        }
+      }
       const sel = isAdmin ? 'from_admin = 0' : 'conv = ?';
       const { results: rows } = await env.DB.prepare(`SELECT id, conv, from_admin, r2_key FROM messages WHERE id IN (${marks}) AND ${sel}`).bind(...ids, ...(isAdmin ? [] : [ROOM])).all();
       if (rows.length) await env.DB.batch(rows.map((r) => env.DB.prepare('INSERT OR IGNORE INTO acks (device, msg_id) VALUES (?, ?)').bind(dev, r.id)));
@@ -282,7 +393,9 @@ async function handleApi(request, env, ctx) {
     const cond = isAdmin ? 'from_admin = 0' : 'from_admin = 1 AND conv = ?';
     const args = isAdmin ? ids : [...ids, me.username];
     const { results } = await env.DB.prepare(`SELECT id, r2_key FROM messages WHERE id IN (${marks}) AND ${cond}`).bind(...args).all();
-    const keys = results.map((r) => r.r2_key).filter(Boolean);
+    const { results: held } = await env.DB.prepare(`SELECT id FROM echoes WHERE id IN (${marks})`).bind(...ids).all();
+    const heldIds = new Set(held.map((r) => r.id));
+    const keys = results.filter((r) => !heldIds.has(r.id)).map((r) => r.r2_key).filter(Boolean);
     if (keys.length) await env.MEDIA.delete(keys);
     if (results.length) {
       const found = results.map((r) => r.id);
@@ -298,7 +411,7 @@ async function handleApi(request, env, ctx) {
     const row = await env.DB.prepare('SELECT r2_key, conv, from_admin FROM messages WHERE id = ?').bind(id).first();
     if (row && ((isAdmin && row.from_admin === 1) || (!isAdmin && row.from_admin === 0 && row.conv === me.username))) {
       if (row.r2_key) await env.MEDIA.delete(row.r2_key);
-      await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+      await env.DB.batch([env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM echoes WHERE id = ?').bind(id)]);
     }
     return json({ ok: true });
   }
@@ -371,7 +484,10 @@ async function handleApi(request, env, ctx) {
   if (path === '/api/password' && method === 'POST') {
     const b = await request.json().catch(() => ({}));
     if (!/^[0-9a-f]{64}$/.test(b.authToken || '') || me.username === ROOM) return err(400, 'bad_input');
-    await env.DB.prepare('UPDATE users SET verifier = ? WHERE username = ?').bind(await sha256hex(b.authToken), me.username).run();
+    await env.DB.batch([
+      env.DB.prepare('UPDATE users SET verifier = ? WHERE username = ?').bind(await sha256hex(b.authToken), me.username),
+      env.DB.prepare('UPDATE google_ids SET pw_set = 1 WHERE username = ?').bind(me.username),
+    ]);
     return json({ ok: true });
   }
 
@@ -423,7 +539,8 @@ export default {
     await env.DB.batch([
       env.DB.prepare('DELETE FROM messages WHERE created_at < ?').bind(Date.now() - 30 * 86400000),
       env.DB.prepare('DELETE FROM messages WHERE conv = ? AND created_at < ?').bind(ROOM, Date.now() - 7 * 86400000),
-      env.DB.prepare('DELETE FROM acks WHERE msg_id NOT IN (SELECT id FROM messages)'),
+      env.DB.prepare('DELETE FROM echoes WHERE created_at < ?').bind(Date.now() - 7 * 86400000),
+      env.DB.prepare('DELETE FROM acks WHERE msg_id NOT IN (SELECT id FROM messages UNION SELECT id FROM echoes)'),
       env.DB.prepare('DELETE FROM devices WHERE last_seen < ?').bind(Date.now() - 90 * 86400000),
     ]);
   },

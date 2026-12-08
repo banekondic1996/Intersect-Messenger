@@ -46,3 +46,26 @@ CREATE TABLE IF NOT EXISTS mutes (
   until INTEGER NOT NULL,
   PRIMARY KEY (owner, conv)
 );
+
+-- Google sign-in: one row per Google account (sub). pw_set = 0 while the chat still uses the username as its encryption password.
+CREATE TABLE IF NOT EXISTS google_ids (
+  sub      TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  pw_set   INTEGER NOT NULL DEFAULT 0
+);
+-- Server-issued login tokens (Google sign-in sessions). Only sha256(token) is stored.
+CREATE TABLE IF NOT EXISTS tokens (
+  username   TEXT NOT NULL,
+  verifier   TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (username, verifier)
+);
+
+-- Admin multi-device sync: a copy of what the admin sent, kept until every other active admin device has fetched it.
+CREATE TABLE IF NOT EXISTS echoes (
+  id         TEXT PRIMARY KEY,
+  conv       TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  r2_key     TEXT,
+  created_at INTEGER NOT NULL
+);

@@ -1,6 +1,5 @@
 // Private on-screen keyboard (pure HTML/CSS/JS). When enabled, text fields are switched to inputmode="none" so the
 // system keyboard (and its predictive text / cloud learning / third-party keyboards) never sees what you type.
-// Optional: shuffle the letter keys every time the keyboard opens, to defeat shoulder-surfing and touch-position loggers.
 import { h } from './ui.js';
 
 const TYPES = new Set(['text', 'password', 'search', '']);
@@ -13,7 +12,7 @@ const LAYOUTS = {
   cy: ['љњертзуиопшђ', 'асдфгхјклчћж', 'ѕџцвбнм'],      // Serbian Cyrillic
 };
 
-let cfg = { vkb: false, vkbShuffle: false, layout: 'us' };
+let cfg = { vkb: false, layout: 'us' };
 let el = null, active = null, mode = 'abc', shift = false, caps = false, lastShift = 0, letters = LAYOUTS.us, observer = null;
 
 const isField = (n) => n && n.nodeType === 1 && ((n.tagName === 'INPUT' && TYPES.has((n.getAttribute('type') || '').toLowerCase())) || n.tagName === 'TEXTAREA');
@@ -36,7 +35,7 @@ function untag(n) {
 }
 
 export function applyVkb(c) {
-  cfg = { vkb: !!c.vkb, vkbShuffle: !!c.vkbShuffle, layout: LAYOUTS[c.vkbLayout] ? c.vkbLayout : 'us' };
+  cfg = { vkb: !!c.vkb, layout: LAYOUTS[c.vkbLayout] ? c.vkbLayout : 'us' };
   if (el && el.isConnected) { letters = LAYOUTS[cfg.layout]; render(); }
   if (cfg.vkb) {
     document.querySelectorAll('input,textarea').forEach(tag);
@@ -55,17 +54,6 @@ export function applyVkb(c) {
     document.querySelectorAll('[data-vk]').forEach(untag);
     hide();
   }
-}
-
-function shuffleLetters() {
-  const base = LAYOUTS[cfg.layout];
-  const all = Array.from(base.join(''));
-  for (let i = all.length - 1; i > 0; i--) {
-    const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
-    [all[i], all[j]] = [all[j], all[i]];
-  }
-  const n0 = Array.from(base[0]).length, n1 = Array.from(base[1]).length;
-  letters = [all.slice(0, n0).join(''), all.slice(n0, n0 + n1).join(''), all.slice(n0 + n1).join('')];
 }
 
 function insert(t) {
@@ -164,7 +152,7 @@ function show() {
   }
   if (!el.isConnected) {
     mode = 'abc'; shift = false; caps = false;
-    letters = cfg.vkbShuffle ? (shuffleLetters(), letters) : LAYOUTS[cfg.layout];
+    letters = LAYOUTS[cfg.layout];
     document.body.append(el);
     document.body.classList.add('vkb-open');
     render();
@@ -188,3 +176,28 @@ document.addEventListener('focusout', () => {
   if (!cfg.vkb) return;
   setTimeout(() => { if (!isField(document.activeElement)) hide(); }, 150);
 });
+
+export const keyboardOpen = () => document.body.classList.contains('vkb-open') || isField(document.activeElement);
+export function hideKeyboard() {
+  const f = document.activeElement;
+  if (f && isField(f)) f.blur();
+  hide();
+}
+// Coming back from another app (Viber, ...) the phone may re-open its own keyboard for the field that was focused.
+// Drop focus (which closes it) and hide ours; tapping the field again then opens only the private keyboard.
+export function resetKeyboardFocus() {
+  if (!cfg.vkb) return;
+  const drop = () => { const f = document.activeElement; if (f && f.dataset && f.dataset.vk) { f.blur(); hide(); } };
+  drop(); setTimeout(drop, 120); setTimeout(drop, 400);
+}
+
+// While the private keyboard is up, tapping anything except the chat background (or another input) must not take the
+// focus away from the text field — so the emoji window, buttons and menus work without the keyboard closing.
+document.addEventListener('pointerdown', (e) => {
+  if (!cfg.vkb) return;
+  const f = document.activeElement;
+  if (!f || !f.dataset || !f.dataset.vk) return;
+  const t = e.target;
+  if (!t || !t.closest || t.closest('input, textarea, select, label, [contenteditable], .msgs, .vkb')) return;
+  e.preventDefault();
+}, true);

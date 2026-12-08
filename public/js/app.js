@@ -1,10 +1,11 @@
 // Intersect Messenger: main application logic.
 import { h, $, toast, openSheet, ic, EMOJI, QUICK_REACTIONS, fmtTime, fmtDay, fmtDur, linkify, hexToRgb } from './ui.js';
 import * as db from './db.js';
-import { api, setCreds, getCreds, setDevice } from './api.js';
+import { api, setCreds, getCreds, setDevice, config as apiConfig, googleLogin, checkPassword } from './api.js';
 import { deriveKeys, normUser, randomPassword, newId, encryptJson, decryptJson, encryptFile, decryptFile, exportKeyB64, importKeyB64, lockBlob, unlockBlob } from './crypto.js';
 import { LIMITS, fmtSize, compressImage, makeAvatar, videoMeta, VoiceRecorder, klipyPick, isKlipyUrl, renderTextImage, getPosition, osmTile } from './media.js';
-import { applyVkb } from './vkb.js';
+import { applyVkb, resetKeyboardFocus, keyboardOpen, hideKeyboard } from './vkb.js';
+import { createMatrix } from './matrix.js';
 import { createRtc } from './rtc.js';
 
 const ua = navigator.userAgent;
@@ -12,6 +13,7 @@ const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' 
 const isAndroid = /Android/.test(ua);
 const isMobile = isIOS || isAndroid;
 const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+if (isIOS && standalone) document.body.classList.add('ios-pwa');
 const isTouch = matchMedia('(pointer: coarse)').matches;
 const USER_RE = /^[a-z0-9][a-z0-9_.-]{2,23}$/;
 // Guest room: a shared account with a publicly known password. Anyone can join; everything lands in one chat in the admin's list.
@@ -20,16 +22,22 @@ const isRoom = (c) => c === GUEST_USER;
 const root = $('#root');
 
 // glass: blur/transparency is OFF by default (heavy on many phones). vkb: private on-screen keyboard.
-const DEFAULTS = { theme: 'auto', accent: '#7b8cff', bg: 'aurora', bgColor: '#05060a', retention: 0, glass: false, vkb: isMobile, vkbShuffle: false, vkbLayout: 'us', micBoost: 1 };
+const DEFAULTS = { theme: 'auto', accent: '#7b8cff', bg: 'aurora', bgColor: '#05060a', retention: 0, glass: false, vkb: isMobile, vkbLayout: 'us', micBoost: 1.7, micPitch: 0, vkbGap: 6 };
 const S = { nick: '', settings: { ...DEFAULTS }, me: null, peer: null, users: [], conv: null, unread: {}, mutes: {}, ws: null, vapid: null, klipy: false };
 const V = { conv: null, lastRec: null, msgsEl: null, count: 0, recs: new Map() }; // current chat view; recs: id -> rec
 const inflight = new Set();
+const cancelled = new Set(); // messages deleted for everyone while they were still uploading
+let tombs = null;
+const tombLoad = async () => tombs || (tombs = new Set((await db.kvGet('tombs')) || []));
+const tombHas = async (k) => (await tombLoad()).has(k);
+async function tombAdd(k) { const t = await tombLoad(); t.add(k); const arr = [...t].slice(-500); tombs = new Set(arr); await db.kvSet('tombs', arr); }
 const urls = new Map();
 const noKeyConvs = new Set(); // convs we hold messages for but can't decrypt (yet)
 let deferredInstall = null;
 let textAsImage = false;
 
 // ======================================================= settings / theme
+const pitchLabel = (v) => { v = Number(v) || 0; return 'Microphone pitch: ' + (v > 0 ? '+' : '') + v.toFixed(2) + (Math.abs(v) < 0.02 ? ' (off)' : ` (≈ ${v > 0 ? '+' : ''}${(12 * Math.log2(1 + v)).toFixed(1)} semitones)`); };
 function applySettings() {
   const s = S.settings;
   const de = document.documentElement;
@@ -40,16 +48,18 @@ function applySettings() {
   document.body.dataset.bg = s.bg;
   document.body.dataset.glass = s.glass ? '1' : '0';
   applyVkb(s);
+  de.style.setProperty('--vkb-gap', (Number(s.vkbGap) || 0) + 'px');
   $('#bg .pat').dataset.p = s.bg;
   const dark = s.theme === 'dark' || (s.theme === 'auto' && !matchMedia('(prefers-color-scheme: light)').matches);
   $('meta[name=theme-color]').content = s.bg === 'solid' ? s.bgColor : dark ? '#05060a' : '#eaeefa';
   if (s.bg === 'image') urlFor('bg:custom').then((u) => u && de.style.setProperty('--bg-image', `url(${u})`));
 }
-async function saveSettings() { await db.kvSet('settings', S.settings); applySettings(); }
+async function saveSettings() { await db.kvSet('settings', S.settings); applySettings(); syncP2pItem(); }
 
 // ======================================================= boot
 async function init() {
   S.settings = { ...DEFAULTS, ...((await db.kvGet('settings')) || {}) };
+  if (!S.settings.mbv2) { S.settings.micBoost = 1.7; S.settings.mbv2 = 1; db.kvSet('settings', S.settings); } // new default: 170%
   if (!S.settings.vkbSet) S.settings.vkb = isMobile; // private keyboard is on by default on phones until the user chooses otherwise
   applySettings();
   let dev = await db.kvGet('deviceId'); // identifies this browser/phone so admin messages reach every admin device
@@ -62,12 +72,18 @@ async function init() {
     const fit = () => { document.documentElement.style.setProperty('--vvh', vv.height + 'px'); window.scrollTo(0, 0); };
     vv.addEventListener('resize', fit); fit();
   }
+  const settle = () => resetKeyboardFocus();
+  window.addEventListener('pageshow', settle); window.addEventListener('focus', settle);
+  let hiddenAt = Date.now();
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && getCreds()) { connectWS(); pullInbox(); flushOutbox(); if (S.conv) markRead(S.conv); refreshProfiles(); }
+    if (document.visibilityState === 'visible') settle();
+    if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+    if (document.visibilityState === 'visible' && getCreds()) { if (Date.now() - hiddenAt > 20000 && S.ws && !document.querySelector('.call')) { const old = S.ws; S.ws = null; try { old.close(); } catch {} } connectWS(); pullInbox(); flushOutbox(); if (S.conv) markRead(S.conv); if (Date.now() - lastProfiles > 300000) { lastProfiles = Date.now(); refreshProfiles(); } }
   });
   window.addEventListener('online', () => { connectWS(); pullInbox(); flushOutbox(); });
-  setInterval(() => { if (getCreds() && document.visibilityState === 'visible') { pullInbox(); } }, 30000);
-  setInterval(() => { if (S.conv && getCreds() && document.visibilityState === 'visible') rtc.peek(S.conv); }, 15000);
+  // Request budget: the live socket tells us when something new arrived, so polling is only a safety net (5 min while the
+  // socket is up, 30 s only while it is down). Presence arrives by push, so no periodic peeks.
+  setInterval(() => { if (getCreds() && document.visibilityState === 'visible') { const live = S.ws && S.ws.readyState === 1; if (!live || Date.now() - lastPull > 300000) pullInbox(); } }, 30000);
 
   if (isMobile && !standalone) return showInstallGate();
   const session = await db.kvGet('session');
@@ -86,7 +102,7 @@ function showInstallGate() {
     isAndroid && h('button', { class: 'btn', style: { width: '100%', marginTop: '18px' }, onclick: async () => {
       if (deferredInstall) { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; } else toast('Use the browser menu → Install app');
     } }, 'Install'),
-    isAndroid && h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); db.kvGet('session').then((s) => { if (s) { setCreds(s); startApp(); } else showLogin(); }); } }, 'Continue in browser'));
+    h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); db.kvGet('session').then((s) => { if (s) { setCreds(s); startApp(); } else showLogin(); }); } }, 'Continue in browser'));
   root.replaceChildren(h('div', { class: 'center-screen' }, card));
 }
 
@@ -111,6 +127,20 @@ function showLogin(msg = '', setupMode = false) {
       }
     },
   }, h('div', { class: 'field' }, user), h('div', { class: 'field' }, pass), setupMode && h('div', { class: 'field' }, setup), err, btn);
+  const alt = h('div', { class: 'alt' });
+  if (!setupMode) apiConfig().then((cfg) => {
+    if (!cfg.google && !cfg.guest) return;
+    alt.append(h('div', { class: 'or' }, 'or'));
+    if (cfg.guest) alt.append(h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginBottom: '10px' }, onclick: () => openGuestSheet(err) }, 'Log in as guest'));
+    if (cfg.google) {
+      // Same look as the guest button. Google's own (invisible) button sits on top so the click is a genuine Google sign-in.
+      const box = h('div', { class: 'gover' });
+      const wrap = h('div', { class: 'gwrap' }, h('button', { class: 'btn ghost', type: 'button', tabindex: '-1', style: { width: '100%' } }, h('span', { class: 'gicon', html: '<svg viewBox="0 0 48 48" width="18" height="18"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.2 5.5-4.7 7.2l7.6 5.9c4.4-4.1 6.9-10.1 6.9-17.6z"/><path fill="#FBBC05" d="M10.5 28.7A14.5 14.5 0 0 1 9.5 24c0-1.6.3-3.2.8-4.7l-7.9-6.1A24 24 0 0 0 0 24c0 3.9.9 7.5 2.6 10.8l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.6-5.9c-2.1 1.4-4.9 2.3-8.3 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>' }), ' Log in with Google'), box);
+      alt.append(wrap);
+      const w = Math.max(200, Math.min(400, Math.round(wrap.getBoundingClientRect().width) || 280));
+      mountGoogle(box, cfg.google, err, w).catch(() => { wrap.remove(); });
+    }
+  });
   const card = h('div', { class: 'card glass' },
     h('button', { class: 'icon-btn vk-toggle', type: 'button', 'aria-label': 'Private keyboard', title: 'Private on-screen keyboard', html: ic.keyboard, style: { opacity: S.settings.vkb ? 1 : 0.55, background: S.settings.vkb ? 'rgba(var(--accent-rgb),.35)' : '' },
       onclick: async () => { S.settings.vkb = !S.settings.vkb; S.settings.vkbSet = true; await saveSettings(); showLogin(err.textContent, setupMode); } }),
@@ -118,10 +148,64 @@ function showLogin(msg = '', setupMode = false) {
     h('h1', {}, setupMode ? 'Owner setup' : 'Intersect'),
     h('p', { class: 'sub' }, setupMode ? 'Create the admin account once.' : 'Private. End-to-end encrypted.'),
     form,
-    !setupMode && h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginTop: '12px' }, onclick: () => openGuestSheet(err) }, 'Log in as guest'),
+    !setupMode && alt,
     h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); showLogin('', !setupMode); } }, setupMode ? 'Back to log in' : 'Owner setup'));
   root.replaceChildren(h('div', { class: 'center-screen' }, card));
   user.focus();
+}
+
+function loadGsi() {
+  if (window.google && window.google.accounts) return Promise.resolve();
+  return new Promise((res, rej) => { const s = h('script', { src: 'https://accounts.google.com/gsi/client', async: true }); s.onload = res; s.onerror = rej; document.head.append(s); });
+}
+async function mountGoogle(box, clientId, errEl, width = 280) {
+  await loadGsi();
+  google.accounts.id.initialize({
+    client_id: clientId, auto_select: false,
+    callback: async (r) => {
+      errEl.textContent = '';
+      try { await doGoogleLogin(r.credential); }
+      catch (ex) { errEl.textContent = ex.message === 'cancelled' ? '' : ex.status === 0 ? 'No connection.' : 'Google sign-in failed.'; }
+    },
+  });
+  google.accounts.id.renderButton(box, { theme: 'outline', size: 'large', shape: 'rectangular', text: 'signin_with', width });
+}
+
+// Google sign-in: the server verified the Google account and issued a login token. Until a chat password is set the
+// encryption key is derived from the username; afterwards this device asks for the chat password.
+async function doGoogleLogin(credential) {
+  const r = await googleLogin(credential);
+  const u = r.username;
+  setCreds({ username: u, authToken: r.token });
+  try {
+    const info = await api.me();
+    const owner = await db.kvGet('cacheOwner');
+    if (owner && owner !== u) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); }
+    let key = await db.keyGet(u);
+    if (!key) key = r.pwSet ? await askChatPassword(u) : (await deriveKeys(u, u)).key;
+    await db.kvSet('cacheOwner', u);
+    await db.kvSet('session', { username: u, authToken: r.token });
+    await db.keySet(u, key);
+    await startApp(info);
+  } catch (e) { setCreds(null); throw e; }
+}
+function askChatPassword(u) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const pw = h('input', { class: 'input', type: 'password', placeholder: 'Chat password', autocomplete: 'current-password' });
+    const err = h('div', { class: 'err' }, '');
+    const btn = h('button', { class: 'btn', style: { width: '100%' }, type: 'submit' }, 'Unlock');
+    const sh = openSheet('Chat password', h('form', {
+      onsubmit: async (e) => {
+        e.preventDefault(); err.textContent = ''; btn.disabled = true;
+        const { key, authToken } = await deriveKeys(u, pw.value);
+        if (await checkPassword(u, authToken)) { done = true; sh.close(); resolve(key); }
+        else { err.textContent = 'Wrong password.'; btn.disabled = false; pw.value = ''; pw.focus(); }
+      },
+    }, h('p', { class: 'muted' }, 'You set a chat password for this account. Enter it to read your messages on this device.'), h('div', { class: 'field' }, pw), err, btn),
+    { center: true, onClose: () => { if (!done) reject(new Error('cancelled')); } });
+    pw.focus();
+  });
 }
 
 function openGuestSheet(errEl) {
@@ -222,9 +306,10 @@ async function startApp(info) {
   S.unread = (await db.kvGet('unread')) || {};
   S.nick = (await db.kvGet('nick')) || '';
   buildShell();
-  if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); } else openConv(S.me.username);
+  if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); } else { mxStart(); }
   connectWS(); pullInbox(); flushOutbox(); loadMutes(); applyRetention(); setInterval(applyRetention, 3600000);
   if (Notification.permission === 'granted') subscribePush().catch(() => {}); else maybePromptNotifications();
+  checkShare();
 }
 
 const initials = (n) => (n || '?').trim().slice(0, 1).toUpperCase();
@@ -233,28 +318,44 @@ function avatarEl(p, size = 44) {
   if (p && p.avatar) a.append(h('img', { src: p.avatar, alt: '' })); else a.textContent = initials(p && (p.displayName || p.username));
   return a;
 }
+// Full-screen profile picture
+function viewAvatar(p) {
+  if (!p || !p.avatar) return toast('No profile picture yet');
+  const lb = h('div', { class: 'lightbox', onclick: () => lb.remove() }, h('img', { src: p.avatar, class: 'avatar-big', alt: '' }), h('div', { class: 'vcount' }, p.displayName || p.username || ''),
+    h('button', { class: 'vclose', type: 'button', 'aria-label': 'Close', html: ic.close }));
+  document.body.append(lb);
+}
 function profileOf(conv) {
+  if (isMx(conv)) { const r = mxRooms[mxRoomOf(conv)]; return { username: conv, displayName: (r && r.name) || 'Matrix chat', avatar: null }; }
   if (S.me.isAdmin) return S.users.find((u) => u.username === conv) || { username: conv, displayName: conv };
   return S.peer || { username: 'owner', displayName: 'Owner' };
 }
 
-let sideEl, headEl, composerEl, drawerEl, menuEl, inputEl, sendBtn, appEl;
+let replyBar, sideEl, headEl, composerEl, drawerEl, menuEl, inputEl, sendBtn, appEl;
 function buildShell() {
-  const admin = S.me.isAdmin;
-  appEl = h('div', { class: 'app' + (admin ? ' admin' : '') });
-  if (admin) {
-    sideEl = h('aside', { class: 'sidebar glass' });
-    appEl.append(sideEl);
-  }
+  appEl = h('div', { class: 'app admin' });
+  sideEl = h('aside', { class: 'sidebar glass' });
+  appEl.append(sideEl);
   headEl = h('header', { class: 'chat-head glass' });
   V.msgsEl = h('div', { class: 'msgs' });
-  V.msgsEl.addEventListener('scroll', () => { if (V.msgsEl.scrollTop < 60) loadMore(); }, { passive: true });
+  V.pinned = true;
+  V.forceUntil = 0;
+  V.stick = () => { if (V.pinned || Date.now() < V.forceUntil) { V.pinned = true; V.msgsEl.scrollTop = V.msgsEl.scrollHeight; } };
+  V.msgsEl.addEventListener('scroll', () => {
+    V.pinned = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 140;
+    if (V.msgsEl.scrollTop < 60) loadMore();
+  }, { passive: true });
+  // stay glued to the newest message when the keyboard opens, images load or new rows arrive (unless the user scrolled up)
+  if (window.ResizeObserver) new ResizeObserver(() => V.stick()).observe(V.msgsEl);
+  new MutationObserver(() => V.stick()).observe(V.msgsEl, { childList: true });
+  V.msgsEl.addEventListener('load', () => V.stick(), true);
   V.msgsEl.addEventListener('pointerdown', () => closeDrawer(), { passive: true }); // only a real touch on the chat closes panels
   composerEl = buildComposer();
   const chat = h('main', { class: 'chat' }, headEl, V.msgsEl, composerEl.wrap);
   appEl.append(chat);
+  wireSwipe(chat);
   root.replaceChildren(appEl);
-  if (admin) { renderSidebar(); renderHead(null); V.msgsEl.replaceChildren(h('div', { class: 'nochat' }, 'Select a conversation')); }
+  renderSidebar(); renderHead(null); V.msgsEl.replaceChildren(h('div', { class: 'nochat' }, 'Select a conversation'));
 }
 
 // ======================================================= sidebar (admin)
@@ -262,6 +363,7 @@ async function refreshUsers() {
   try { S.users = (await api.listUsers()).users; await db.kvSet('users', S.users); }
   catch (e) { handleApiError(e); S.users = (await db.kvGet('users')) || S.users; }
   renderSidebar();
+  await ensureGuestKey();
 }
 async function refreshProfiles() {
   if (!S.me) return;
@@ -277,28 +379,37 @@ function previewOf(r) {
   return who + ({ image: '📷 Photo', video: '🎬 Video', voice: '🎤 Voice message', file: '📎 ' + (r.name || 'File') }[r.kind] || 'Attachment');
 }
 let sideTimer;
+function sideItems() {
+  if (S.me.isAdmin) return S.users;
+  const owner = { username: S.me.username, displayName: (S.peer && S.peer.displayName) || 'Owner', avatar: S.peer && S.peer.avatar };
+  const rooms = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat' }));
+  return [owner, ...rooms];
+}
 function renderSidebar() { clearTimeout(sideTimer); sideTimer = setTimeout(doRenderSidebar, 40); }
 async function doRenderSidebar() {
   if (!sideEl) return;
   const q = (sideEl.querySelector('input')?.value || '').toLowerCase();
-  const rows = await Promise.all(S.users.map(async (u) => ({ u, last: await db.lastMsg(u.username), locked: !(await db.keyGet(u.username)) || noKeyConvs.has(u.username) })));
+  const rows = await Promise.all(sideItems().map(async (u) => ({ u, last: await db.lastMsg(u.username), locked: S.me.isAdmin && (!(await db.keyGet(u.username)) || noKeyConvs.has(u.username)) })));
   rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0));
   const list = h('div', { class: 'list' });
   rows.filter((r) => !q || r.u.username.includes(q) || (r.u.displayName || '').toLowerCase().includes(q)).forEach(({ u, last, locked }) => {
     const muted = (S.mutes[u.username] || 0) > Date.now();
-    list.append(h('button', { class: 'item' + (S.conv === u.username ? ' active' : ''), onclick: () => openConv(u.username) },
-      avatarEl(u, 50),
+    const itemBtn = h('button', { class: 'item' + (S.conv === u.username ? ' active' : ''), onclick: () => { if (itemBtn._lp) { itemBtn._lp = false; return; } openConv(u.username); } },
+      h('div', { class: 'avwrap', onclick: (e) => { if (u.avatar) { e.stopPropagation(); viewAvatar(u); } } }, avatarEl(u, 50)),
       h('div', { class: 'meta' },
-        h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username, h('small', { class: 'un' }, ' @' + u.username)), h('span', { class: 'time' }, last ? fmtTime(last.ts) : '')),
-        h('div', { class: 'prev' }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, locked ? '🔒 Enter password to unlock' : previewOf(last)), h('span', { class: 'row-flex', style: { gap: '4px' } }, muted && h('span', { html: ic.bellOff, style: { opacity: .6, display: 'flex' } }), (S.unread[u.username] || 0) > 0 && h('span', { class: 'badge' }, S.unread[u.username]))))));
+        h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username), h('span', { class: 'time' }, last ? fmtTime(last.ts) : '')),
+        h('div', { class: 'prev' }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, locked ? '🔒 Enter password to unlock' : previewOf(last)), h('span', { class: 'row-flex', style: { gap: '4px' } }, muted && h('span', { html: ic.bellOff, style: { opacity: .6, display: 'flex' } }), (S.unread[u.username] || 0) > 0 && h('span', { class: 'badge' }, S.unread[u.username])))));
+    longPress(itemBtn, () => itemMenu(u));
+    list.append(itemBtn);
   });
-  if (!S.users.length) list.append(h('div', { class: 'empty' }, 'No users yet. Tap + to create one.'));
+  if (S.me.isAdmin && !S.users.length) list.append(h('div', { class: 'empty' }, 'No users yet. Tap + to create one.'));
+  if (!S.me.isAdmin) for (const id of Object.keys(mxInvites)) list.prepend(h('button', { class: 'item invite', onclick: () => openInvite(id) }, h('div', { class: 'avwrap' }, avatarEl({ username: '✉' }, 50)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Invitation from ' + (mxInvites[id].by || 'someone'))), h('div', { class: 'prev' }, 'Tap to accept or decline'))));
   const search = sideEl.querySelector('input');
   const keep = search && document.activeElement === search;
   sideEl.replaceChildren(
-    h('div', { class: 'side-head' }, h('div', { onclick: openSettings, style: { cursor: 'pointer' } }, avatarEl(S.me, 38)), h('h2', {}, 'Chats'),
-      h('button', { class: 'icon-btn', 'aria-label': 'Add user', html: ic.userPlus, onclick: () => openUserSheet() }),
-      h('button', { class: 'icon-btn', 'aria-label': 'Settings', html: ic.gear, onclick: openSettings })),
+    h('div', { class: 'side-head' }, h('div', { onclick: openSettings, style: { cursor: 'pointer' } }, avatarEl(S.me, 38)), h('h2', {}, 'Intersect Messenger'),
+      h('button', { class: 'icon-btn', 'aria-label': S.me.isAdmin ? 'Add user' : 'New chat', html: ic.userPlus, onclick: () => (S.me.isAdmin ? openUserSheet() : mxEnabled() ? openMatrixNew() : toast('Not available here')) }),
+      h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: sideMenu })),
     h('div', { class: 'side-search' }, h('input', { class: 'input', placeholder: 'Search', value: q, oninput: renderSidebar })),
     list);
   if (keep) { const i = sideEl.querySelector('input'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
@@ -313,42 +424,65 @@ async function markRead(conv) { if (S.unread[conv]) { S.unread[conv] = 0; await 
 
 // ======================================================= chat view
 function muteText(conv) {
+  if (isMx(conv)) return null;
   const u = S.mutes[S.me.isAdmin ? conv : S.me.username] || 0;
   if (u <= Date.now()) return null;
   return u > 4e12 ? 'Muted' : 'Muted until ' + fmtTime(u);
 }
+const mxStatus = (conv) => ((mxState === 'offline' ? 'Matrix offline · ' : 'Matrix · ') + (keyCache.has(conv) ? '🔒 password-encrypted' : 'no chat password'));
+const keyCache = new Set();
+let showUn = false; // admin: tap the name in the chat header to reveal the @username
 function renderHead(conv) {
-  if (!conv) { headEl.style.display = S.me.isAdmin ? 'none' : ''; return; }
+  if (!conv) { headEl.style.display = 'none'; return; }
   headEl.style.display = '';
   const p = profileOf(conv);
   const mt = muteText(conv);
   const online = rtc.isOnline(conv);
-  headEl.replaceChildren(
+  headEl.replaceChildren(...[
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', html: ic.back, onclick: () => history.back() }),
-    h('div', { onclick: !S.me.isAdmin ? openSettings : null, style: { cursor: S.me.isAdmin ? 'default' : 'pointer' } }, avatarEl(p, 40)),
-    h('div', { class: 'who' }, h('div', { class: 'title' }, p.displayName || p.username), h('div', { class: 'status' }, mt ? mt : isRoom(conv) ? 'Guest room' : online ? h('span', { class: 'online' }, 'online') : 'offline')),
-    rtc.supported && !isRoom(conv) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
-    rtc.supported && !isRoom(conv) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Video call', html: ic.video, onclick: () => rtc.startCall(conv, true) }),
-    h('button', { class: 'icon-btn', 'aria-label': 'Mute', html: mt ? ic.bellOff : ic.bell, onclick: () => openMuteSheet(conv) }),
-    S.me.isAdmin ? h('button', { class: 'icon-btn', 'aria-label': 'More', html: ic.dots, onclick: () => openChatMenu(conv) }) : h('button', { class: 'icon-btn', 'aria-label': 'Settings', html: ic.gear, onclick: openSettings }));
+    h('div', { onclick: () => viewAvatar(p), style: { cursor: 'zoom-in' }, 'aria-label': 'View profile picture' }, avatarEl(p, 40)),
+    h('div', { class: 'who', style: S.me.isAdmin ? { cursor: 'pointer' } : {}, onclick: S.me.isAdmin && !isRoom(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title' }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? mxStatus(conv) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? h('span', { class: 'online' }, 'online') : 'offline')),
+    rtc.supported && !isRoom(conv) && !isMx(conv) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
+    h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: (e) => chatMenu(e, conv) })].filter(Boolean));
 }
 
 async function openConv(conv) {
+  showUn = false;
   S.conv = conv; V.conv = conv;
   doRenderSidebar(); // highlight the active chat right away
-  rtc.peek(conv);
-  if (S.me.isAdmin && !appEl.classList.contains('in-chat')) { appEl.classList.add('in-chat'); history.pushState({ chat: conv }, ''); }
+  if (!isMx(conv)) rtc.peek(conv);
+  closeSearch(); closeMediaPanel(); clearReply();
+  if (isMx(conv)) { if (await db.keyGet(conv)) keyCache.add(conv); else keyCache.delete(conv); }
+  if (!appEl.classList.contains('in-chat')) { appEl.classList.add('in-chat'); history.pushState({ chat: conv }, ''); }
   renderHead(conv);
   composerEl.wrap.style.display = '';
   await renderChat();
   markRead(conv);
   if (S.me.isAdmin && (!(await db.keyGet(conv)) || noKeyConvs.has(conv))) openExistingSheet(conv);
 }
-window.addEventListener('popstate', () => { if (appEl && appEl.classList.contains('in-chat')) closeChat(); });
+// Back (phone) first dismisses whatever is on top of the chat: shared panel, search, emoji/attach drawer, keyboard. Only then it leaves the chat.
+function dismissTop() {
+  if (mediaPanel) { closeMediaPanel(); return true; }
+  if (searchState) { closeSearch(); return true; }
+  if (drawerEl && (drawerEl.classList.contains('open') || menuEl.classList.contains('open'))) { closeDrawer(); return true; }
+  if (keyboardOpen()) { hideKeyboard(); return true; }
+  return false;
+}
+let ignorePop = false;
+window.addEventListener('popstate', () => {
+  if (ignorePop) { ignorePop = false; return; }
+  if (!appEl || !appEl.classList.contains('in-chat')) return;
+  // Something was on top (keyboard, emoji window, panel…): close just that and step forward again, so the chat's history entry is
+  // restored without creating a new one (browsers may skip entries added without a tap, which made the 2nd back do nothing).
+  if (dismissTop()) { ignorePop = true; history.forward(); setTimeout(() => { ignorePop = false; }, 600); return; }
+  closeChat();
+});
 function closeChat() {
+  closeSearch(); closeMediaPanel();
   appEl.classList.remove('in-chat'); S.conv = null; V.conv = null;
-  V.msgsEl.replaceChildren(h('div', { class: 'nochat' }, 'Select a conversation'));
-  composerEl.wrap.style.display = 'none'; renderHead(null); renderSidebar();
+  renderSidebar();
+  // let the slide-out animation finish before the chat content is cleared
+  setTimeout(() => { if (S.conv) return; V.msgsEl.replaceChildren(h('div', { class: 'nochat' }, 'Select a conversation')); composerEl.wrap.style.display = 'none'; renderHead(null); }, 420);
 }
 
 async function renderChat() {
@@ -358,10 +492,11 @@ async function renderChat() {
   const recs = await db.msgsByConv(V.conv, V.count);
   if (!recs.length) m.append(helloEl());
   recs.forEach((r) => addRow(r));
-  m.scrollTop = m.scrollHeight;
+  V.pinned = true; m.scrollTop = m.scrollHeight;
+  requestAnimationFrame(() => { V.stick(); setTimeout(V.stick, 250); });
   updateSendBar();
 }
-const helloEl = () => h('div', { class: 'hello', id: 'hello' }, '🔒 Messages are encrypted on your device with your shared password. Nobody else can read them.');
+const helloEl = () => h('div', { class: 'hello', id: 'hello' }, isMx(V.conv) ? 'Matrix chat. Messages are readable by the Matrix servers unless you set a chat password (⋮ menu).' : '🔒 Messages are encrypted on your device with your shared password. Nobody else can read them.');
 let loadingMore = false;
 async function loadMore() {
   if (loadingMore || !V.conv || V.count > 5000) return;
@@ -382,17 +517,13 @@ async function loadMore() {
 }
 
 // A "unit" is one message, or an album (several photos sent together share a group id and render as one swipeable bubble).
-const unitSel = (rec) => (rec.grp ? `.row[data-grp="${rec.grp}"]` : `.row[data-id="${rec.id}"]`);
+const unitSel = (rec) => `.row[data-id="${rec.id}"]`;
 const groupMembers = (grp) => [...V.recs.values()].filter((r) => r.grp === grp).sort((a, b) => (a.gi || 0) - (b.gi || 0));
 
 function addRow(rec, { animate = null } = {}) {
   const m = V.msgsEl;
   $('#hello', m)?.remove();
   V.recs.set(rec.id, rec);
-  if (rec.grp) {
-    const existing = m.querySelector(unitSel(rec));
-    if (existing) return replaceUnit(existing, rec); // another photo of an album we already show
-  }
   const prev = V.lastRec;
   const newDay = !prev || new Date(prev.ts).toDateString() !== new Date(rec.ts).toDateString();
   if (newDay) m.append(h('div', { class: 'day' }, fmtDay(rec.ts)));
@@ -424,11 +555,7 @@ function removeRow(id) {
   const rec = V.recs.get(id);
   V.recs.delete(id);
   if (V.msgsEl) {
-    if (rec && rec.grp) {
-      const rest = groupMembers(rec.grp);
-      const row = V.msgsEl.querySelector(unitSel(rec));
-      if (row) { if (rest.length) replaceUnit(row, rest[0]); else row.remove(); }
-    } else V.msgsEl.querySelector(`.row[data-id="${id}"]`)?.remove();
+    if (true) V.msgsEl.querySelector(`.row[data-id="${id}"]`)?.remove();
   }
   updateSendBar();
 }
@@ -544,7 +671,7 @@ function updateSendBar() {
   }
 }
 
-const unitRecs = (rec) => (rec.grp ? groupMembers(rec.grp) : [rec]);
+const unitRecs = (rec) => [rec];
 function footEl(rec, status) {
   const filey = rec.type === 'media' && rec.kind !== 'image' && rec.kind !== 'video';
   return h('span', { class: 'foot' }, fmtTime(rec.ts),
@@ -586,9 +713,16 @@ function locEl(rec) {
 
 function rowFor(bubble, rec, gap, extra = {}) {
   attachPress(bubble, rec);
+  if (rec.reply) bubble.prepend(quoteEl(rec));
   if (rec.nick && !rec.mine) bubble.prepend(h('div', { class: 'nick' }, rec.nick));
   const row = h('div', { class: 'row ' + (rec.mine ? 'mine' : 'theirs') + (gap ? ' gap-top' : ''), 'data-id': rec.id, ...extra }, bubble);
-  const likes = Object.values(rec.liked_by || {});
+  if (rec.type === 'media' && rec.kind === 'image' && rec.status !== 'sending') { // heart button sits beside the photo, vertically centred
+    const hearted = Object.values(rec.liked_by || {}).includes(quickRx()[0]);
+    const heart = h('button', { type: 'button', class: 'mheart' + (hearted ? ' on' : ''), 'aria-label': 'React', html: hearted ? quickRx()[0] : '♡', onclick: (e) => { e.stopPropagation(); setReaction(rec, quickRx()[0]); } });
+    const line = h('div', { class: 'brow' }, bubble, heart);
+    row.prepend(line);
+  }
+  const likes = Object.values(rec.liked_by || {}).filter((e) => !(rec.type === 'media' && rec.kind === 'image' && rec.status !== 'sending' && e === quickRx()[0])); // that one is shown by the heart button
   if (likes.length) { row.classList.add('has-chips'); row.append(h('div', { class: 'chips' }, likes.map((e) => h('span', { class: 'chip' }, e)))); }
   return row;
 }
@@ -622,7 +756,6 @@ function buildAlbumRow(rec, gap) {
 }
 
 function buildRow(rec, gap = false) {
-  if (rec.grp) return buildAlbumRow(rec, gap);
   const bubble = h('div', { class: 'bubble' });
   const foot = footEl(rec, rec.status);
   if (rec.type === 'text') {
@@ -630,7 +763,7 @@ function buildRow(rec, gap = false) {
     bubble.append(h('span', { class: 'txt' }, linkify(rec.text)), foot);
   } else if (rec.type === 'gif') {
     bubble.classList.add(rec.kind === 'sticker' ? 'sticker' : 'media');
-    if (isKlipyUrl(rec.url)) bubble.append(h('img', { src: rec.url, alt: rec.title || rec.kind, loading: 'lazy', class: rec.kind === 'sticker' ? '' : 'gifimg', width: rec.w || undefined, height: rec.h || undefined }));
+    if (isKlipyUrl(rec.url)) bubble.append(h('img', { src: rec.url, alt: rec.title || rec.kind, class: rec.kind === 'sticker' ? '' : 'gifimg', width: rec.w || undefined, height: rec.h || undefined, onload: () => V.stick() }));
     else bubble.append(h('div', { class: 'ph' }, 'Blocked source'));
     bubble.append(foot);
   } else if (rec.type === 'loc') {
@@ -646,7 +779,8 @@ function buildRow(rec, gap = false) {
         h('div', { class: 'ficon', html: ic.file }), h('div', {}, h('div', { class: 'fname' }, rec.name || 'File'), h('div', { class: 'fsize' }, fmtSize(rec.size || 0)))), foot);
     }
     if (rec.mine && rec.status === 'sending' && rec.kind !== 'image' && rec.kind !== 'video') bubble.append(h('div', { class: 'prog' }, h('i', { style: { width: (rec.progress || 0) * 100 + '%' } })));
-  } else bubble.append(h('span', { class: 'txt' }, '🔒 Message could not be decrypted'), foot);
+  } else if (rec.type === 'locked') bubble.append(h('span', { class: 'txt' }, '🔒 Encrypted message — set the chat password (⋮ menu) to read it'), foot);
+  else bubble.append(h('span', { class: 'txt' }, '🔒 Message could not be decrypted'), foot);
   return rowFor(bubble, rec, gap);
 }
 
@@ -656,24 +790,36 @@ async function openViewer(rec) {
   const urlsL = (await Promise.all(list.map((r) => urlFor(r.id)))).filter(Boolean);
   if (!urlsL.length) return;
   let i = Math.max(0, list.findIndex((r) => r.id === rec.id)), sc = 1, tx = 0, ty = 0;
-  const img = h('img', { class: 'vimg', draggable: 'false', alt: 'photo' });
+  const imgs = urlsL.map((u) => h('img', { class: 'vimg', draggable: 'false', alt: 'photo', src: u }));
+  const track = h('div', { class: 'vtrack' }, imgs.map((im) => h('div', { class: 'vslide' }, im)));
+  let img = imgs[0], dragX = 0;
   const cnt = h('div', { class: 'vcount' });
   const prev = h('button', { class: 'vnav prev', type: 'button', 'aria-label': 'Previous photo', html: '‹' });
   const next = h('button', { class: 'vnav next', type: 'button', 'aria-label': 'Next photo', html: '›' });
   const close = h('button', { class: 'vclose', type: 'button', 'aria-label': 'Close', html: ic.close });
-  const lb = h('div', { class: 'lightbox' }, img, cnt, prev, next, close);
+  const lb = h('div', { class: 'lightbox' }, track, cnt, prev, next, close);
   const apply = () => { img.style.transform = `translate(${tx}px, ${ty}px) scale(${sc})`; };
   const clampPan = () => {
     const mx = Math.max(0, (img.clientWidth * sc - lb.clientWidth) / 2), my = Math.max(0, (img.clientHeight * sc - lb.clientHeight) / 2);
     tx = Math.max(-mx, Math.min(mx, tx)); ty = Math.max(-my, Math.min(my, ty));
   };
-  const show = (n) => {
-    i = (n + urlsL.length) % urlsL.length; sc = 1; tx = ty = 0; img.src = urlsL[i]; apply();
+  const place = (animate) => {
+    track.style.transition = animate ? 'transform .3s cubic-bezier(.22,.8,.3,1)' : 'none';
+    track.style.transform = `translateX(calc(${-i * 100}% + ${dragX}px))`;
+  };
+  const show = (n, animate = true) => {
+    const ni = Math.max(0, Math.min(urlsL.length - 1, n));
+    if (ni !== i || !img) { img.style.transform = ''; }
+    i = ni; img = imgs[i]; sc = 1; tx = ty = 0; dragX = 0; apply(); place(animate);
     cnt.textContent = urlsL.length > 1 ? `${i + 1} / ${urlsL.length}` : '';
-    prev.style.display = next.style.display = urlsL.length > 1 ? '' : 'none';
+    prev.style.display = urlsL.length > 1 && i > 0 ? '' : 'none'; next.style.display = urlsL.length > 1 && i < urlsL.length - 1 ? '' : 'none';
   };
   const zoomTo = (v) => { sc = Math.max(1, Math.min(6, v)); if (sc === 1) tx = ty = 0; clampPan(); apply(); };
-  const end = () => { lb.remove(); document.removeEventListener('keydown', key); };
+  const end = () => {
+    lb.remove(); document.removeEventListener('keydown', key);
+    const eat = (ev) => { ev.stopPropagation(); ev.preventDefault(); }; // the tap that closed the viewer must not hit whatever is behind it
+    document.addEventListener('click', eat, true); setTimeout(() => document.removeEventListener('click', eat, true), 450);
+  };
   const key = (e) => { if (e.key === 'Escape') end(); else if (e.key === 'ArrowLeft') show(i - 1); else if (e.key === 'ArrowRight') show(i + 1); else if (e.key === '+' || e.key === '=') zoomTo(sc * 1.4); else if (e.key === '-') zoomTo(sc / 1.4); };
   document.addEventListener('keydown', key);
   prev.onclick = (e) => { e.stopPropagation(); show(i - 1); };
@@ -693,6 +839,10 @@ async function openViewer(rec) {
     if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; zoomTo(startSc * (Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / (startD || 1))); moved = 99; return; }
     moved += Math.abs(e.clientX - old.clientX) + Math.abs(e.clientY - old.clientY);
     if (sc > 1) { tx += e.clientX - old.clientX; ty += e.clientY - old.clientY; clampPan(); apply(); }
+    else if (urlsL.length > 1 && Math.abs(e.clientX - sx) > Math.abs(e.clientY - sy)) { // finger-following swipe between photos
+      let d = e.clientX - sx; if ((i === 0 && d > 0) || (i === urlsL.length - 1 && d < 0)) d *= 0.3;
+      dragX = d; place(false);
+    }
   });
   lb.addEventListener('pointerup', (e) => {
     if (!ptrs.has(e.pointerId)) return;
@@ -700,17 +850,17 @@ async function openViewer(rec) {
     ptrs.delete(e.pointerId);
     if (ptrs.size || wasPinch) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
-    if (sc === 1 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) return show(i + (dx < 0 ? 1 : -1));
+    if (sc === 1 && dragX) { const go = Math.abs(dx) > lb.clientWidth * 0.2 && Math.abs(dx) > Math.abs(dy); dragX = 0; return show(go ? i + (dx < 0 ? 1 : -1) : i); }
     if (moved < 8) {
       const now = Date.now();
       if (e.target === img && now - lastTap < 320) { zoomTo(sc > 1 ? 1 : 2.5); lastTap = 0; return; }
       lastTap = now;
-      if (e.target === lb && sc === 1) end(); // tap on the dark background closes
+      if (!e.target.closest('.vimg') && sc === 1) end(); // tap on the dark background closes
     }
   });
-  lb.addEventListener('pointercancel', (e) => ptrs.delete(e.pointerId));
+  lb.addEventListener('pointercancel', (e) => { ptrs.delete(e.pointerId); if (dragX) { dragX = 0; place(true); } });
   document.body.append(lb);
-  show(i);
+  show(i, false);
 }
 
 // ======================================================= long-press menu: react / copy / delete
@@ -722,15 +872,21 @@ function attachPress(el, rec) {
   ['pointerup', 'pointercancel', 'pointerleave'].forEach((ev) => el.addEventListener(ev, cancel));
   el.addEventListener('contextmenu', (e) => { e.preventDefault(); cancel(); showMsgMenu(rec, el); });
   el.addEventListener('selectstart', (e) => e.preventDefault());
-  el.addEventListener('dblclick', () => setReaction(rec, '❤️'));
+  if (rec.type !== 'media' || rec.kind !== 'image') el.addEventListener('dblclick', () => setReaction(rec, quickRx()[0]));
+}
+const quickRx = () => (Array.isArray(S.settings.qr) && S.settings.qr.length === QUICK_REACTIONS.length ? S.settings.qr : QUICK_REACTIONS);
+function pickEmoji(onPick) {
+  const body = h('div', { class: 'emoji-pick' }, Object.entries(EMOJI).map(([k, list]) => h('div', {}, list.map((e) => h('button', { type: 'button', onclick: () => { sh.close(); onPick(e); } }, e)))));
+  const sh = openSheet('Choose emoji', body);
 }
 function showMsgMenu(rec, el) {
   const myRole = S.me.isAdmin ? 'a' : 'u';
   const r = el.getBoundingClientRect();
   const wrap = h('div', { class: 'ctx-wrap', onpointerdown: (e) => { if (e.target === wrap) close(); } });
   const close = () => { wrap.classList.remove('in'); setTimeout(() => wrap.remove(), 200); };
-  const rx = h('div', { class: 'ctx-rx rx glass' }, QUICK_REACTIONS.map((e) => h('button', { class: (rec.liked_by || {})[myRole] === e ? 'sel' : '', onclick: () => { close(); setReaction(rec, e); } }, e)));
+  const rx = h('div', { class: 'ctx-rx rx glass' }, quickRx().map((e, i) => { const b = h('button', { class: (rec.liked_by || {})[myRole] === e ? 'sel' : '', onclick: () => { if (b._lp) return; close(); setReaction(rec, e); } }, e); longPress(b, () => pickEmoji(async (n) => { const q = quickRx().slice(); q[i] = n; S.settings.qr = q; await saveSettings(); b.textContent = n; })); return b; }));
   const acts = h('div', { class: 'acts glass' },
+    rec.type !== 'locked' && h('button', { onclick: () => { close(); startReply(rec); } }, h('span', { html: ic.reply }), 'Reply'),
     rec.type === 'text' && h('button', { onclick: () => { close(); navigator.clipboard && navigator.clipboard.writeText(rec.text).then(() => toast('Copied')); } }, h('span', { html: ic.copy }), 'Copy'),
     h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, false); } }, h('span', { html: ic.trash }), 'Delete for me'),
     rec.mine && h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, true); } }, h('span', { html: ic.trash }), 'Delete for everyone'));
@@ -739,7 +895,7 @@ function showMsgMenu(rec, el) {
   let left = rec.mine ? r.right - w : r.left;
   left = Math.max(10, Math.min(left, innerWidth - w - 10));
   let top = Math.max(56, r.top - 60);
-  const total = 60 + (rec.type === 'text' ? 3 : 2) * 46 + 20;
+  const total = 60 + (rec.type === 'text' ? 4 : 3) * 46 + 20;
   if (top + total > innerHeight - 10) top = Math.max(10, innerHeight - total - 10);
   ctx.style.left = left + 'px'; ctx.style.top = top + 'px';
   wrap.addEventListener('selectstart', (e) => e.preventDefault());
@@ -757,8 +913,9 @@ async function setReaction(rec, emoji) {
   sendCtrl(rec.conv, { op: 'react', id: rec.id, emoji: next });
 }
 async function deleteMsg(rec, everyone) {
-  const list = rec.grp ? groupMembers(rec.grp) : [rec]; // deleting an album removes every photo in it
+  const list = [rec];
   for (const r of list) {
+    if (everyone && r.mine) cancelled.add(r.id);
     await db.msgDelete(r.id); await db.blobDel(r.id); urls.delete(r.id);
     removeRow(r.id);
     if (everyone && r.mine) { api.retract(r.id).catch(() => {}); sendCtrl(r.conv, { op: 'del', id: r.id }); }
@@ -767,20 +924,22 @@ async function deleteMsg(rec, everyone) {
 }
 
 // ======================================================= composer
-let taiItem;
+let taiItem, p2pItem;
+const syncP2pItem = () => { if (p2pItem) p2pItem.style.display = S.settings.p2pAuto === false ? '' : 'none'; };
 function buildComposer() {
   const wrap = h('div', { class: 'composer-wrap' });
   drawerEl = h('div', { class: 'drawer glass' });
   taiItem = h('button', { type: 'button', onclick: () => { menuEl.classList.remove('open'); setTextAsImage(!textAsImage); } });
   menuEl = h('div', { class: 'menu glass' },
+    isTouch && menuItem(ic.image, 'Take picture', () => pickFile('image/*', 'environment')),
     menuItem(ic.image, 'Photo or video', () => pickFile('image/*,video/*')),
     menuItem(ic.file, 'File', () => pickFile('')),
     menuItem(ic.pin, 'Location', shareLocation),
-    rtc.supported && menuItem(ic.p2p, 'Send directly (P2P)', pickDirect),
+    rtc.supported && (p2pItem = menuItem(ic.p2p, 'Send directly (P2P)', pickDirect)),
     menuItem(ic.gif, 'GIF', () => openDrawer('gifs')),
     menuItem(ic.sticker, 'Sticker', () => openDrawer('stickers')),
     taiItem);
-  setTaiLabel();
+  setTaiLabel(); syncP2pItem();
   inputEl = h('textarea', { rows: 1, placeholder: textAsImage ? 'Message (sent as image)' : 'Message', enterkeyhint: 'send', autocapitalize: 'sentences' });
   inputEl.addEventListener('input', () => { autoGrow(); syncSend(); });
   inputEl.addEventListener('focus', closeDrawer);
@@ -799,7 +958,9 @@ function buildComposer() {
   sendBar = h('div', { class: 'sendbar', onclick: () => { if (sendBar.classList.contains('bad')) [...V.recs.values()].filter((r) => r.mine && r.status === 'failed').forEach(retryRec); } }, sendBarLbl, h('div', { class: 'bar' }, sendBarFill));
   const form = h('form', { class: 'composer glass' + (textAsImage ? ' tai' : ''), onsubmit: (e) => e.preventDefault() }, attach, h('div', { class: 'inputwrap' }, inputEl, emojiBtn), recUI, sendBtn);
   wrap.append(menuEl, drawerEl, sendBar, form);
-  if (S.me.isAdmin) wrap.style.display = 'none';
+  wrap.style.display = 'none';
+  replyBar = h('div', { class: 'replybar glass', style: { display: 'none' } });
+  wrap.insertBefore(replyBar, form);
   return { wrap, form };
 }
 const menuItem = (icon, label, fn) => h('button', { type: 'button', onclick: () => { menuEl.classList.remove('open'); fn(); } }, h('span', { html: icon, style: { display: 'flex' } }), label);
@@ -861,8 +1022,10 @@ function gifPanel(kind) {
 
 // ======================================================= sending
 async function addOutgoing(rec) {
+  if (V.replyTo && V.replyTo.conv === rec.conv && rec.mine) { rec.reply = { id: V.replyTo.id, mineQuoted: V.replyTo.mine, snip: V.replyTo.snip }; clearReply(); }
   await db.msgPut(rec);
-  if (V.conv === rec.conv) addRow(rec, { animate: 'out' });
+  if (V.conv === rec.conv) { V.pinned = true; V.forceUntil = Date.now() + 5000; // images/GIFs load a moment later; keep following
+    addRow(rec, { animate: 'out' }); V.stick(); }
   renderSidebar();
   transmit(rec);
 }
@@ -913,8 +1076,8 @@ async function sendMedia(kind, blob, meta = {}) {
   await addOutgoing(rec);
 }
 
-function pickFile(accept) {
-  const input = h('input', { type: 'file', multiple: true, accept, style: { display: 'none' } });
+function pickFile(accept, capture) {
+  const input = h('input', { type: 'file', multiple: !capture, accept, ...(capture ? { capture } : {}), style: { display: 'none' } });
   input.addEventListener('change', async () => { const files = [...input.files]; input.remove(); if (files.length) await handleFiles(files); });
   document.body.append(input); input.click();
 }
@@ -931,6 +1094,18 @@ async function prepareMedia(f) {
 async function handleFiles(files) {
   if (!V.conv || !(await ensureKey())) return;
   const conv = V.conv;
+  const viaP2p = rtc.supported && S.settings.p2pAuto !== false && !isRoom(conv) && !isMx(conv) && rtc.isOnline(conv);
+  if (viaP2p) { // peer is online and direct transfer is on: send straight device-to-device, fall back to the server per file
+    const rest = [];
+    for (const f of files) {
+      let blob = f, name = f.name, send = f;
+      if (f.type.startsWith('image/')) { try { const c = await compressImage(f); blob = c.blob; send = c.blob; name = c.blob.name || f.name; } catch {} }
+      const ok = await rtc.sendFile(conv, send, { auto: true, name });
+      if (!ok) rest.push(f);
+    }
+    if (!rest.length) return;
+    files = rest;
+  }
   const media = files.filter((f) => f.type.startsWith('image/') || f.type.startsWith('video/'));
   const others = files.filter((f) => !media.includes(f));
   const prepared = [];
@@ -955,7 +1130,7 @@ let rec_ = null, recTimer;
 async function startRecording() {
   if (!navigator.mediaDevices || !window.MediaRecorder) return toast('Voice recording is not supported here');
   try {
-    rec_ = new VoiceRecorder(); await rec_.start(S.settings.micBoost);
+    rec_ = new VoiceRecorder(); await rec_.start(S.settings.micBoost, S.settings.micPitch);
     composerEl.form.classList.add('recording');
     sendBtn.classList.remove('mic'); sendBtn.innerHTML = ic.send;
     recTimer = setInterval(() => { $('#rect').textContent = fmtDur(rec_.seconds); if (rec_.seconds >= LIMITS.voiceMaxSec) finishRecording(); }, 250);
@@ -977,7 +1152,7 @@ async function finishRecording() {
 }
 
 // ======================================================= transport
-const getKey = (conv) => db.keyGet(S.me.isAdmin ? conv : S.me.username);
+const getKey = (conv) => db.keyGet(S.me.isAdmin || isMx(conv) ? conv : S.me.username);
 
 let slots = 2;
 const waiters = [];
@@ -988,6 +1163,12 @@ async function transmit(rec) {
   if (inflight.has(rec.id) || !getCreds()) return;
   inflight.add(rec.id);
   let held = false;
+  if (isMx(rec.conv)) {
+    try { await mxTransmit(rec); if (rec.type === 'media') Batch.done++; }
+    catch (e) { if (e.status === 0) { if (rec.type === 'media') setProgress(rec, rec.progress || 0, 'offline'); } else { rec.status = 'failed'; await db.msgPut(rec); updateRow(rec); updateSendBar(); toast(e.status === 413 ? 'File too large for your Matrix server' : 'Could not send over Matrix'); } }
+    finally { inflight.delete(rec.id); }
+    return;
+  }
   const isMedia = rec.type === 'media';
   try {
     const key = await getKey(rec.conv);
@@ -1004,6 +1185,7 @@ async function transmit(rec) {
       rec.uploaded = true; await db.msgPut(rec);
       release(); held = false;
     }
+    if (cancelled.has(rec.id) || !(await db.msgGet(rec.id))) { api.retract(rec.id).catch(() => {}); return; } // deleted while uploading: never send it
     if (isMedia) setProgress(rec, 0.98, 'sending');
     const payload = { t: rec.type, ts: rec.ts };
     if (isRoom(rec.conv)) payload.nick = (S.me.isAdmin ? S.me.displayName : S.nick) || '';
@@ -1014,7 +1196,9 @@ async function transmit(rec) {
       Object.assign(payload, { kind: rec.kind, mime: rec.mime, name: rec.name, size: rec.size, w: rec.w, h: rec.h, dur: rec.dur });
       if (rec.grp) Object.assign(payload, { grp: rec.grp, gi: rec.gi, gn: rec.gn });
     }
+    if (rec.reply) payload.reply = { id: rec.reply.id, by: rec.reply.mineQuoted ? 'me' : 'peer', snip: rec.reply.snip };
     await api.send({ id: rec.id, conv: rec.conv, body: await encryptJson(key, payload, rec.id), media: isMedia });
+    if (cancelled.has(rec.id) || !(await db.msgGet(rec.id))) { api.retract(rec.id).catch(() => {}); sendCtrl(rec.conv, { op: 'del', id: rec.id }); return; } // deleted while the send was in flight
     rec.status = 'sent'; rec.progress = 1; rec.phase = '';
     if (isMedia) Batch.done++;
     await db.msgPut(rec); updateRow(rec); updateSendBar();
@@ -1026,6 +1210,7 @@ async function transmit(rec) {
 }
 
 async function sendCtrl(conv, payload) {
+  if (isMx(conv)) return mxCtrl(conv, payload);
   const key = await getKey(conv);
   if (!key) return;
   const id = newId();
@@ -1038,25 +1223,34 @@ async function flushOutbox() {
   if (!S.me || !getCreds()) return;
   const q = (await db.kvGet('ctrlq')) || [];
   if (q.length) { await db.kvSet('ctrlq', []); for (const c of q) { try { await api.send(c); } catch (e) { if (e.status === 0) { const k = (await db.kvGet('ctrlq')) || []; k.push(c); await db.kvSet('ctrlq', k); } } } }
-  const convs = S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username];
+  const convs = S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username, ...Object.keys(mxRooms).map((id) => MX + id)];
   for (const c of convs) for (const r of await db.msgsByConv(c, 40)) if (r.mine && r.status === 'sending') transmit(r);
 }
 
 // Receiving: pull -> decrypt -> store -> (media: download + decrypt) -> ack. Server copy is deleted on ack.
 let pulling = false, again = false;
+let pullStart = 0;
+let lastPull = 0, lastProfiles = 0;
 async function pullInbox() {
   if (!S.me || !getCreds()) return;
-  if (pulling) { again = true; return; }
-  pulling = true;
+  if (pulling && Date.now() - pullStart < 45000) { again = true; return; } // a stuck pull (stalled request) must not block the queue forever
+  pulling = true; pullStart = lastPull = Date.now();
   try {
     do {
       again = false;
       // Conversations we can't decrypt yet are skipped (and stay on the server) so they can't block the queue.
       const skip = new Set(noKeyConvs);
       if (S.me.isAdmin) for (const u of S.users) if (!(await db.keyGet(u.username))) skip.add(u.username);
-      const { messages } = await api.inbox([...skip]);
+      let { messages } = await api.inbox([...skip]);
+      // a brand-new user (e.g. a Google sign-up) isn't in our list yet: refresh it so its key can be derived
+      if (S.me.isAdmin && messages.some((m) => !S.users.some((u) => u.username === m.conv))) {
+        await refreshUsers();
+        const skip2 = new Set(noKeyConvs);
+        for (const u of S.users) if (!(await db.keyGet(u.username))) skip2.add(u.username);
+        ({ messages } = await api.inbox([...skip2]));
+      }
       const ok = [];
-      for (const m of messages) if (await processIncoming(m)) ok.push(m.id);
+      for (const m of messages) { try { if (await processIncoming(m)) ok.push(m.id); } catch (e) { if (e && e.status === 401) throw e; } } // one bad message never blocks the rest
       if (ok.length) await api.ack(ok);
       if (messages.length >= 50 && ok.length) again = true;
     } while (again);
@@ -1066,7 +1260,7 @@ async function pullInbox() {
 
 // Current key first, then keys from before a password change.
 async function keysFor(conv) {
-  const name = S.me.isAdmin ? conv : S.me.username;
+  const name = S.me.isAdmin || isMx(conv) ? conv : S.me.username;
   const cur = await db.keyGet(name);
   const prev = (await db.keyGet(name + '~prev')) || [];
   return [cur, ...prev].filter(Boolean);
@@ -1082,6 +1276,7 @@ const cleanId = (x) => (typeof x === 'string' && /^[A-Za-z0-9_-]{8,48}$/.test(x)
 
 async function processIncoming(m) {
   if (await db.msgGet(m.id)) return true;
+  if (await tombHas(m.conv + ':' + m.id)) return true; // the sender already deleted it for everyone: drop it
   const keys = await keysFor(m.conv);
   if (!keys.length) { noKeyConvs.add(m.conv); renderSidebar(); return false; }
   let p, key;
@@ -1093,17 +1288,19 @@ async function processIncoming(m) {
     noKeyConvs.add(m.conv); renderSidebar();
     return false;
   }
-  const peerRole = S.me.isAdmin ? 'u' : 'a';
+  const echo = !!m.echo; // sent by this account from another device
+  const peerRole = echo ? 'a' : S.me.isAdmin ? 'u' : 'a';
   if (p.t === 'ctrl') {
     const r = await db.msgGet(p.id);
     if (r && r.conv === m.conv) {
       if (p.op === 'react') { r.liked_by = r.liked_by || {}; if (p.emoji) r.liked_by[peerRole] = String(p.emoji).slice(0, 8); else delete r.liked_by[peerRole]; await db.msgPut(r); if (V.conv === m.conv) updateRow(r); }
-      else if (p.op === 'del' && !r.mine) { await db.msgDelete(p.id); await db.blobDel(p.id); if (V.conv === m.conv) removeRow(p.id); renderSidebar(); }
-    }
+      else if (p.op === 'del' && (echo ? r.mine : !r.mine)) { await db.msgDelete(p.id); await db.blobDel(p.id); if (V.conv === m.conv) removeRow(p.id); renderSidebar(); }
+    } else if (!r && p.op === 'del' && !echo) await tombAdd(m.conv + ':' + String(p.id)); // delete arrived before the message itself
     return true;
   }
-  const rec = { id: m.id, conv: m.conv, mine: false, ts: Number(p.ts) || m.createdAt, type: p.t, liked_by: {} };
+  const rec = { id: m.id, conv: m.conv, mine: echo, ts: Number(p.ts) || m.createdAt, type: p.t, liked_by: {}, ...(echo ? { status: 'sent', progress: 1, uploaded: true } : {}) };
   if (isRoom(m.conv) && p.nick) rec.nick = String(p.nick).slice(0, 24);
+  { const rp = cleanReply(p.reply, echo); if (rp) rec.reply = rp; }
   if (p.t === 'text') rec.text = String(p.text || '');
   else if (p.t === 'gif') Object.assign(rec, { kind: p.kind === 'sticker' ? 'sticker' : 'gif', url: String(p.url || ''), thumb: p.thumb, w: p.w, h: p.h, title: String(p.title || '').slice(0, 120) });
   else if (p.t === 'loc') {
@@ -1126,8 +1323,8 @@ async function processIncoming(m) {
   } else rec.type = 'bad';
   await db.msgPut(rec);
   const open = V.conv === m.conv, seen = open && document.visibilityState === 'visible';
-  if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; addRow(rec, { animate: seen ? 'in' : null }); if (near || !seen) V.msgsEl.scrollTop = V.msgsEl.scrollHeight; }
-  if (!seen) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); }
+  if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen ? 'in' : null }); V.stick(); }
+  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); }
   renderSidebar();
   return true;
 }
@@ -1137,9 +1334,11 @@ const rtc = createRtc({
   send: (o) => { const ws = S.ws; if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return true; } return false; },
   keys: (conv) => keysFor(conv),
   micGain: () => S.settings.micBoost || 1,
+  micPitch: () => Number(S.settings.micPitch) || 0,
   ice: () => api.rtcIce(),
   name: (conv) => { try { return profileOf(conv).displayName || conv; } catch { return conv; } },
   onFile: (f) => p2pFile(f),
+  autoAccept: () => S.settings.p2pAuto !== false,
   changed: () => { if (S.conv && headEl) renderHead(S.conv); },
 });
 async function p2pFile({ conv, id, name, mime, size, blob, mine }) {
@@ -1148,13 +1347,13 @@ async function p2pFile({ conv, id, name, mime, size, blob, mine }) {
   await db.blobSet(id, blob);
   await db.msgPut(rec);
   const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
-  if (open) { addRow(rec, { animate: seen ? (mine ? 'out' : 'in') : null }); V.msgsEl.scrollTop = V.msgsEl.scrollHeight; }
+  if (open) { V.pinned = true; addRow(rec, { animate: seen ? (mine ? 'out' : 'in') : null }); V.stick(); }
   if (!mine && !seen) { S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); }
   renderSidebar();
 }
 function pickDirect() {
   if (!V.conv) return;
-  if (isRoom(V.conv)) return toast('Direct transfer is not available in the guest room');
+  if (isRoom(V.conv) || isMx(V.conv)) return toast('Direct transfer is only available in the owner chat');
   const conv = V.conv;
   const input = h('input', { type: 'file', style: { display: 'none' } });
   input.addEventListener('change', () => { const f = input.files[0]; input.remove(); if (f) rtc.sendFile(conv, f); });
@@ -1166,7 +1365,7 @@ function connectWS() {
   let ws, hb;
   try { ws = new WebSocket(api.wsUrl()); } catch { return; }
   S.ws = ws;
-  ws.onopen = () => { pullInbox(); flushOutbox(); if (S.conv) rtc.peek(S.conv); hb = setInterval(() => { try { ws.send('ping'); } catch {} }, 25000); };
+  ws.onopen = () => { pullInbox(); flushOutbox(); if (S.conv) rtc.peek(S.conv); hb = setInterval(() => { try { ws.send('ping'); } catch {} }, 50000); };
   ws.onmessage = (e) => {
     if (e.data === 'n') return pullInbox();
     if (typeof e.data === 'string' && e.data[0] === '{') {
@@ -1231,7 +1430,12 @@ function openChatMenu(conv) {
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openExistingSheet(conv); } }, 'Enter their password (on this device)'),
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openUserSheet(conv); } }, 'Reset password (changes it on the server)'),
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: async () => { sh.close(); if (!confirm('Delete all cached messages for this chat on this device?')) return; for (const r of await db.msgsByConv(conv, 100000)) { await db.msgDelete(r.id); await db.blobDel(r.id); } renderChat(); renderSidebar(); } }, 'Clear local chat'),
-    h('button', { class: 'btn danger', style: { width: '100%' }, onclick: async () => { sh.close(); if (!confirm(`Delete user "${conv}" and their pending messages? This cannot be undone.`)) return; try { await api.deleteUser(conv); closeChat(); await refreshUsers(); toast('User deleted'); } catch { toast('Could not delete'); } } }, 'Delete user')), { center: true });
+    h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); deleteUserFlow(conv); } }, 'Delete user')), { center: true });
+}
+// Works without knowing the user's password (deleting only needs the admin login).
+async function deleteUserFlow(conv) {
+  if (!confirm(`Delete user "${conv}" and their pending messages? This cannot be undone.`)) return;
+  try { await api.deleteUser(conv); await db.keyDel?.(conv); if (S.conv === conv) closeChat(); noKeyConvs.delete(conv); await refreshUsers(); toast('User deleted'); } catch { toast('Could not delete'); }
 }
 
 function openUserSheet(resetFor) {
@@ -1333,20 +1537,36 @@ function openSettings() {
       isAndroid && h('p', { class: 'muted' }, 'Android: if nothing arrives after swiping the app away, open system Settings → Apps → Intersect → Battery and choose Unrestricted, and make sure notifications are allowed for Chrome/the installed app.'),
 
       h('div', { class: 'sec' }, 'Privacy'),
+      rtc.supported && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Direct transfer (P2P)'), h('div', { class: 'muted' }, 'Photos, videos and files go straight device-to-device when both of you are online, without a prompt. Turn off to send only on request via the attach menu.')),
+        h('button', { class: 'switch' + (s.p2pAuto !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.p2pAuto !== false), onclick: async () => { s.p2pAuto = s.p2pAuto === false; await saveSettings(); render(); } }, h('i', {}))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Private keyboard'), h('div', { class: 'muted' }, 'Built-in on-screen keyboard. The system keyboard never sees what you type.')),
         h('button', { class: 'switch' + (s.vkb ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.vkb), onclick: async () => { s.vkb = !s.vkb; s.vkbSet = true; await saveSettings(); render(); } }, h('i', {}))),
-      s.vkb && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Shuffle keys'), h('div', { class: 'muted' }, 'Random letter layout each time it opens.')),
-        h('button', { class: 'switch' + (s.vkbShuffle ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.vkbShuffle), onclick: async () => { s.vkbShuffle = !s.vkbShuffle; await saveSettings(); render(); } }, h('i', {}))),
 
       s.vkb && h('div', {}, h('div', { class: 'muted', style: { margin: '6px 0' } }, 'Keyboard layout'),
         h('div', { class: 'pill-row' }, [['us', 'English (US)'], ['sr', 'Srpski (latinica)'], ['cy', 'Српски (ћирилица)']].map(([v, l]) => h('button', { class: 'pill' + (s.vkbLayout === v ? ' on' : ''), onclick: async () => { s.vkbLayout = v; await saveSettings(); render(); } }, l)))),
 
+      isIOS && s.vkb && h('div', {}, h('div', { class: 'muted', style: { margin: '10px 0 4px' } }, 'Keyboard under space: ' + (s.vkbGap ?? 6) + ' px'),
+        h('input', { type: 'range', class: 'range', min: 0, max: 40, step: 1, value: s.vkbGap ?? 6, 'aria-label': 'Keyboard under space',
+          oninput: (e) => { e.target.previousSibling.textContent = 'Keyboard under space: ' + e.target.value + ' px'; document.documentElement.style.setProperty('--vkb-gap', e.target.value + 'px'); },
+          onchange: async (e) => { s.vkbGap = Number(e.target.value); await saveSettings(); } })),
+
       h('div', { class: 'sec' }, 'Microphone'),
       h('div', { class: 'muted' }, 'Boost for voice messages and calls: ' + Math.round((s.micBoost || 1) * 100) + '%'),
-      h('input', { type: 'range', class: 'range', min: 1, max: 4, step: 0.25, value: s.micBoost || 1, 'aria-label': 'Microphone boost',
+      h('input', { type: 'range', class: 'range', min: 1, max: 4, step: 0.05, value: s.micBoost || 1, 'aria-label': 'Microphone boost',
         oninput: (e) => { e.target.previousSibling.textContent = 'Boost for voice messages and calls: ' + Math.round(e.target.value * 100) + '%'; },
         onchange: async (e) => { s.micBoost = Number(e.target.value); await saveSettings(); } }),
-      h('p', { class: 'muted' }, 'Applies to the next call or recording. Very high values can distort loud voices.'),
+      h('div', { class: 'muted', style: { marginTop: '12px' } }, pitchLabel(s.micPitch)),
+      h('input', { type: 'range', class: 'range', min: -0.5, max: 0.5, step: 0.05, value: s.micPitch || 0, 'aria-label': 'Microphone pitch',
+        oninput: (e) => { e.target.previousSibling.textContent = pitchLabel(Number(e.target.value)); },
+        onchange: async (e) => { s.micPitch = Math.abs(Number(e.target.value)) < 0.02 ? 0 : Number(e.target.value); await saveSettings(); } }),
+      h('p', { class: 'muted' }, 'Pitch changes your voice in calls and voice messages (0 = off), which makes it harder to reuse for voice cloning. Applies to the next call or recording. Very high boost can distort loud voices.'),
+
+      mxEnabled() && h('div', { class: 'sec' }, 'Matrix'),
+      mxEnabled() && (mx.account()
+        ? h('div', {}, h('p', { class: 'muted' }, `Signed in as ${mx.account().userId}. Chats with other people use the Matrix network, not this app's server.`),
+            h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: async () => { if (!confirm('Log out of Matrix on this device? Chats stay stored here.')) return; await mx.logout(); mxState = 'off'; render(); } }, 'Log out of Matrix'))
+        : h('div', {}, h('p', { class: 'muted' }, 'Chat with people other than the owner through Matrix. Your messages go straight to your Matrix homeserver, not through this app\'s server.'),
+            h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => { sh.close(); openMatrixLogin(); } }, 'Log in to Matrix'))),
 
       S.me.isAdmin && h('div', { class: 'sec' }, 'Guest room'),
       S.me.isAdmin && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Allow guests'), h('div', { class: 'muted' }, 'Adds a "Log in as guest" room. All guests share one chat in your list. The room password is public.')),
@@ -1362,7 +1582,8 @@ function openSettings() {
       h('p', { class: 'muted' }, 'Photos max 2.5 MB · videos 35 MB · files 10 MB. Media is removed from the server as soon as it is delivered (or after 24 h).'),
 
       h('div', { class: 'sec' }, 'Account'),
-      !S.me.isAdmin && !isRoom(S.me.username) && h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: openChangePassword }, 'Change password'),
+      S.me.google && h('p', { class: 'muted' }, 'Signed in with Google.' + (S.me.pwSet ? '' : ' Chat encryption uses your username until you set a chat password.')),
+      !S.me.isAdmin && !isRoom(S.me.username) && h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: openChangePassword }, S.me.google && !S.me.pwSet ? 'Set chat password' : 'Change password'),
       h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); logout(); } }, 'Log out')].filter(Boolean));
   };
   render();
@@ -1372,10 +1593,16 @@ function openMuteAll() {
   const s2 = openSheet('Mute all chats', h('div', { class: 'pill-row' }, [['1 hour', 3600e3], ['5 hours', 5 * 3600e3], ['24 hours', 24 * 3600e3], ['Forever', -1], ['Unmute', 0]].map(([l, ms]) => h('button', { class: 'pill', onclick: () => set(ms) }, l))), { center: true });
 }
 
+// Keys the admin can derive on its own: the guest room (public password) and Google users who haven't set a chat password yet (password = username).
 async function ensureGuestKey() {
-  if (!S.me.isAdmin || !S.users.some((u) => u.username === GUEST_USER) || (await db.keyGet(GUEST_USER))) return;
-  await db.keySet(GUEST_USER, (await deriveKeys(GUEST_USER, GUEST_PW, { extractable: true })).key);
-  renderSidebar();
+  if (!S.me || !S.me.isAdmin) return;
+  let changed = false;
+  for (const u of S.users) {
+    if (!(u.username === GUEST_USER || u.defaultPw) || (await db.keyGet(u.username))) continue;
+    await db.keySet(u.username, (await deriveKeys(u.username, u.username === GUEST_USER ? GUEST_PW : u.username, { extractable: true })).key);
+    noKeyConvs.delete(u.username); changed = true;
+  }
+  if (changed) renderSidebar();
 }
 async function setGuestRoom(on) {
   if (on) {
@@ -1428,6 +1655,7 @@ function openExistingSheet(prefill) {
     h('div', { class: 'field' }, h('label', {}, 'Username'), un),
     h('div', { class: 'field' }, h('label', {}, 'Password'), pw),
     err, btn,
+    prefill && S.users.some((u) => u.username === prefill) && h('button', { class: 'btn danger', type: 'button', style: { width: '100%', marginTop: '10px' }, onclick: () => { sh.close(); deleteUserFlow(prefill); } }, 'Delete this user (no password needed)'),
     h('button', { class: 'link', type: 'button', style: { marginTop: '12px' }, onclick: () => { sh.close(); openImport(); } }, 'Import many from a backup file')), { center: true });
   (prefill ? pw : un).focus();
 }
@@ -1501,6 +1729,7 @@ function openImport() {
 }
 
 function openChangePassword() {
+  const defaultState = !!(S.me.google && !S.me.pwSet); // Google account still encrypting with its username
   const cur = h('input', { class: 'input', type: 'password', placeholder: 'Current password', autocomplete: 'current-password' });
   const n1 = h('input', { class: 'input', type: 'password', placeholder: 'New password (min 6)', autocomplete: 'new-password' });
   const n2 = h('input', { class: 'input', type: 'password', placeholder: 'Repeat new password', autocomplete: 'new-password' });
@@ -1514,22 +1743,26 @@ function openChangePassword() {
       if (n1.value !== n2.value) return (err.textContent = "New passwords don't match.");
       btn.disabled = true; btn.textContent = 'Working…';
       try {
-        const old = await deriveKeys(un, cur.value);
-        if (old.authToken !== getCreds().authToken) { err.textContent = 'Current password is wrong.'; btn.disabled = false; btn.textContent = 'Change password'; return; }
+        if (!defaultState) {
+          const old = await deriveKeys(un, cur.value);
+          if (!(await checkPassword(un, old.authToken))) { err.textContent = 'Current password is wrong.'; btn.disabled = false; btn.textContent = 'Set password'; return; }
+        }
         const nw = await deriveKeys(un, n1.value);
         await api.changePassword(nw.authToken);
         await archiveKey(un);                  // messages already on the device / in flight use the old key
         await db.keySet(un, nw.key);
         setCreds({ username: un, authToken: nw.authToken });
         await db.kvSet('session', { username: un, authToken: nw.authToken });
+        S.me.pwSet = true;
         try { S.ws && S.ws.close(); } catch {}
         sh.close(); toast('Password changed. Tell the admin the new one.', 5000);
       } catch { err.textContent = 'Could not change password. Connection?'; btn.disabled = false; btn.textContent = 'Change password'; }
     },
   },
     h('p', { class: 'muted' }, "This changes the key used to encrypt and decrypt your messages. The admin must enter your new password on their device (Chat → ⋯ → Enter their password) to read new messages. Anything the admin sends before that can't be read by them."),
-    h('div', { class: 'field' }, cur), h('div', { class: 'field' }, n1), h('div', { class: 'field' }, n2), err, btn), { center: true });
-  cur.focus();
+    defaultState && h('p', { class: 'muted' }, 'Right now your chat is encrypted with a key made from your username, which the owner already knows. Set a chat password to make it private to the two of you, then tell the owner the password.'),
+    !defaultState && h('div', { class: 'field' }, cur), h('div', { class: 'field' }, n1), h('div', { class: 'field' }, n2), err, btn), { center: true });
+  (defaultState ? n1 : cur).focus();
 }
 
 async function runPushTest(delay) {
@@ -1543,3 +1776,523 @@ async function runPushTest(delay) {
 }
 
 init();
+
+
+// ======================================================= share target (Android/Chrome: "Share → Intersect")
+async function checkShare() {
+  if (!('caches' in window)) return;
+  let meta, files = [];
+  try {
+    const c = await caches.open('intersect-share');
+    const r = await c.match('/shared/meta');
+    if (!r) return;
+    meta = await r.json();
+    for (const i of meta.files) {
+      const fr = await c.match('/shared/' + i);
+      if (fr) files.push(new File([await fr.blob()], decodeURIComponent(fr.headers.get('x-name') || 'file'), { type: fr.headers.get('content-type') || '' }));
+    }
+    await caches.delete('intersect-share');
+  } catch { return; }
+  history.replaceState(null, '', '/');
+  const text = [meta.title, meta.text, meta.url].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join('\n').trim();
+  if (!text && !files.length) return;
+  const go = async (conv) => {
+    await openConv(conv);
+    if (files.length) await handleFiles(files);
+    if (text) { inputEl.value = (inputEl.value ? inputEl.value + '\n' : '') + text; autoGrow(); syncSend(); if (!S.settings.vkb) inputEl.focus(); }
+  };
+  const what = [files.length && `${files.length} file${files.length > 1 ? 's' : ''}`, text && 'text'].filter(Boolean).join(' + ');
+  if (!S.me.isAdmin) return go(S.me.username);
+  const sh = openSheet(`Send ${what} to…`, h('div', { class: 'list' }, S.users.map((u) => h('button', { class: 'item', onclick: () => { sh.close(); go(u.username); } },
+    h('div', { class: 'avwrap' }, avatarEl(u, 44)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username)))))), { center: true });
+}
+
+// ======================================================= Matrix chats (normal users) — direct to the user's own homeserver
+// Messages never touch the Intersect server. Rooms are ordinary Matrix rooms; an optional per-chat password encrypts
+// every message in the browser (AES-GCM) before it is sent, so the homeserver only stores ciphertext.
+const MX = 'mx:';
+const isMx = (c) => typeof c === 'string' && c.startsWith(MX);
+const mxRoomOf = (c) => c.slice(MX.length);
+const mx = createMatrix({ load: () => db.kvGet('matrix'), save: (v) => (v ? db.kvSet('matrix', v) : db.kvDel('matrix')) });
+let mxRooms = {}, mxInvites = {}, mxState = 'off';
+const mxSave = () => Promise.all([db.kvSet('mxrooms', mxRooms), db.kvSet('mxinvites', mxInvites)]);
+const mxEnabled = () => !!S.me && !S.me.isAdmin && !isRoom(S.me.username);
+const mxKey = (roomId) => db.keyGet(MX + roomId);
+
+async function mxStart() {
+  if (!mxEnabled()) return;
+  mxRooms = (await db.kvGet('mxrooms')) || {}; mxInvites = (await db.kvGet('mxinvites')) || {};
+  if (!(await mx.init())) return;
+  if (!mx.isRunning()) mx.start(mxOnSync, (st) => { mxState = st; if (st === 'auth') { toast('Matrix session expired. Log in again in Settings.', 5000); } });
+}
+async function mxName(userId) {
+  const p = await mx.profile(userId);
+  return (p && p.displayname) || userId;
+}
+async function mxResolve(roomId) {
+  const r = mxRooms[roomId] || (mxRooms[roomId] = { id: roomId, name: null, peer: null });
+  try {
+    const me = mx.account().userId, j = await mx.members(roomId);
+    const others = Object.keys(j).filter((u) => u !== me);
+    r.group = others.length > 1;
+    if (others.length === 1 && !r.peer) { r.peer = others[0]; r.name = (j[others[0]] && j[others[0]].display_name) || others[0]; }
+    else if (others.length > 1 && !r.name) r.name = others.map((u) => (j[u] && j[u].display_name) || u.split(':')[0].replace(/^@/, '')).slice(0, 3).join(', ');
+  } catch {}
+  if (!r.name) r.name = r.peer || 'Matrix chat';
+}
+async function mxOnSync(r, initial) {
+  const rooms = r.rooms || {}, me = mx.account().userId;
+  for (const [id, inv] of Object.entries(rooms.invite || {})) {
+    const ev = ((inv.invite_state && inv.invite_state.events) || []).find((e) => e.type === 'm.room.member' && e.state_key === me);
+    mxInvites[id] = { by: (ev && ev.sender) || 'someone' };
+  }
+  for (const id of Object.keys(rooms.leave || {})) { delete mxRooms[id]; delete mxInvites[id]; if (S.conv === MX + id) closeChat(); }
+  for (const [id, jr] of Object.entries(rooms.join || {})) {
+    delete mxInvites[id];
+    if (!mxRooms[id] || !mxRooms[id].name) await mxResolve(id);
+    for (const ev of (jr.timeline && jr.timeline.events) || []) { try { await mxIncoming(id, ev, initial); } catch {} }
+  }
+  await mxSave(); renderSidebar();
+}
+const mxDescribe = (p) => (p.t === 'gif' ? '[GIF]' : p.t === 'loc' ? '📍 Location' : p.t === 'media' ? `[${p.kind || 'file'}] ${p.name || ''}`.trim() : '');
+async function mxIncoming(roomId, ev, initial) {
+  const conv = MX + roomId, me = mx.account().userId, c = ev.content || {};
+  if (ev.type === 'm.room.encrypted') {
+    const id = 'e' + String(ev.event_id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 46);
+    if (await db.msgGet(id)) return;
+    await db.msgPut({ id, conv, mine: ev.sender === me, ts: ev.origin_server_ts || Date.now(), type: 'text', text: '🔒 Matrix end-to-end encrypted message — this app cannot read those. Start a new chat from here instead.', liked_by: {} });
+    return;
+  }
+  if (ev.type !== 'm.room.message' && ev.type !== 'org.intersect.ctrl') return;
+  const mine = ev.sender === me;
+  const id = cleanId(c['org.intersect.id']) || 'e' + String(ev.event_id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 46);
+  const key = await mxKey(roomId);
+  let p = null, locked = null;
+  if (c['org.intersect.enc']) {
+    if (key) { try { p = await decryptJson(key, c['org.intersect.enc'], id); } catch { locked = c['org.intersect.enc']; } } else locked = c['org.intersect.enc'];
+  } else if (c['org.intersect.p'] && typeof c['org.intersect.p'] === 'object') p = c['org.intersect.p'];
+  else if (ev.type === 'm.room.message' && ['m.image', 'm.video', 'm.audio', 'm.file'].includes(c.msgtype) && typeof c.url === 'string' && c.url.startsWith('mxc://')) {
+    const info = c.info || {}, g = c['org.intersect.grp'] || {};
+    p = { t: 'media', ts: ev.origin_server_ts, kind: { 'm.image': 'image', 'm.video': 'video', 'm.audio': 'voice', 'm.file': 'file' }[c.msgtype], mime: info.mimetype || '', name: c.filename || c.body || 'file', size: info.size, w: info.w, h: info.h, dur: (info.duration || 0) / 1000, mxc: c.url, enc: false, grp: g.grp, gi: g.gi, gn: g.gn };
+    if (p.kind === 'voice' && !c['org.matrix.msc3245.voice']) p.kind = 'file';
+  } else if (ev.type === 'm.room.message' && c.msgtype === 'm.location' && /^geo:(-?[\d.]+),(-?[\d.]+)/.test(c.geo_uri || '')) { const g = /^geo:(-?[\d.]+),(-?[\d.]+)/.exec(c.geo_uri); p = { t: 'loc', lat: Number(g[1]), lon: Number(g[2]), ts: ev.origin_server_ts }; }
+  else if (ev.type === 'm.room.message' && typeof c.body === 'string') p = { t: 'text', text: c.body.slice(0, 8000), ts: ev.origin_server_ts };
+  if (p && p.t === 'ctrl') {
+    const r = await db.msgGet(String(p.id));
+    if (r && r.conv === conv) {
+      const role = mine ? 'u' : 'a';
+      if (p.op === 'react') { r.liked_by = r.liked_by || {}; if (p.emoji) r.liked_by[role] = String(p.emoji).slice(0, 8); else delete r.liked_by[role]; await db.msgPut(r); if (V.conv === conv) updateRow(r); }
+      else if (p.op === 'del' && (mine ? r.mine : !r.mine)) { await db.msgDelete(r.id); await db.blobDel(r.id); if (V.conv === conv) removeRow(r.id); }
+    } else if (!r && p.op === 'del' && !mine) await tombAdd(conv + ':' + String(p.id));
+    return;
+  }
+  if (ev.type === 'org.intersect.ctrl') return;
+  if (await db.msgGet(id)) return;
+  if (await tombHas(conv + ':' + id)) return;
+  const rec = { id, conv, mine, ts: Number(p && p.ts) || ev.origin_server_ts || Date.now(), liked_by: {}, ...(mine ? { status: 'sent', progress: 1, uploaded: true } : {}) };
+  const room = mxRooms[roomId];
+  if (!mine && room && room.group) rec.nick = String(ev.sender).split(':')[0].replace(/^@/, '').slice(0, 24);
+  if (!room.peer && !mine && !room.group) { room.peer = ev.sender; }
+  { const rp = cleanReply((p && p.reply) || c['org.intersect.reply'], mine); if (rp) rec.reply = rp; }
+  if (locked) Object.assign(rec, { type: 'locked', raw: locked });
+  else if (!p) return;
+  else if (p.t === 'text') Object.assign(rec, { type: 'text', text: String(p.text || '') });
+  else if (p.t === 'gif') Object.assign(rec, { type: 'gif', kind: p.kind === 'sticker' ? 'sticker' : 'gif', url: String(p.url || ''), thumb: p.thumb, w: p.w, h: p.h, title: String(p.title || '').slice(0, 120) });
+  else if (p.t === 'loc') { const lat = Number(p.lat), lon = Number(p.lon); if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) Object.assign(rec, { type: 'loc', lat, lon, acc: Math.max(0, Math.round(Number(p.acc) || 0)) }); else return; }
+  else if (p.t === 'media') {
+    const kind = ['image', 'video', 'voice', 'file'].includes(p.kind) ? p.kind : 'file';
+    Object.assign(rec, { type: 'media', kind, mime: String(p.mime || ''), name: String(p.name || '').slice(0, 120), size: Number(p.size) || 0, w: Number(p.w) || 0, h: Number(p.h) || 0, dur: Number(p.dur) || 0 });
+    const g = cleanId(p.grp);
+    if (g && (kind === 'image' || kind === 'video') && Number.isInteger(p.gi) && Number.isInteger(p.gn) && p.gn > 1 && p.gn <= 10 && p.gi >= 0 && p.gi < p.gn) Object.assign(rec, { grp: g, gi: p.gi, gn: p.gn });
+    try {
+      const buf = await mx.download(String(p.mxc || ''));
+      await db.blobSet(rec.id, p.enc ? await decryptFile(key, buf, rec.id, rec.mime) : new Blob([buf], { type: rec.mime }));
+    } catch { rec.expired = true; }
+  } else return;
+  await db.msgPut(rec);
+  const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
+  if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen && !initial ? 'in' : null }); V.stick(); }
+  if (!seen && !mine && !initial) {
+    S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge();
+    if (document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
+  }
+}
+async function mxTransmit(rec) {
+  const roomId = mxRoomOf(rec.conv), key = await mxKey(roomId);
+  const isMedia = rec.type === 'media';
+  const payload = { t: rec.type, ts: rec.ts };
+  if (rec.type === 'text') payload.text = rec.text;
+  else if (rec.type === 'gif') Object.assign(payload, { kind: rec.kind, url: rec.url, thumb: rec.thumb, w: rec.w, h: rec.h, title: rec.title });
+  else if (rec.type === 'loc') Object.assign(payload, { lat: rec.lat, lon: rec.lon, acc: rec.acc });
+  else {
+    if (!rec.mxc) {
+      setProgress(rec, 0, 'encrypting');
+      const blob = await db.blobGet(rec.id);
+      if (!blob) throw Object.assign(new Error('lost'), { status: 400 });
+      const body = key ? new Blob([await encryptFile(key, blob, rec.id)]) : blob;
+      setProgress(rec, 0.1, 'uploading');
+      rec.mxc = await mx.upload(body, key ? 'file.bin' : rec.name, key ? '' : rec.mime); rec.mxEnc = !!key; await db.msgPut(rec);
+    }
+    Object.assign(payload, { kind: rec.kind, mime: rec.mime, name: rec.name, size: rec.size, w: rec.w, h: rec.h, dur: rec.dur, mxc: rec.mxc, enc: rec.mxEnc });
+    if (rec.grp) Object.assign(payload, { grp: rec.grp, gi: rec.gi, gn: rec.gn });
+  }
+  if (rec.reply) payload.reply = { id: rec.reply.id, by: rec.reply.mineQuoted ? 'me' : 'peer', snip: rec.reply.snip };
+  // With a chat password: our own encrypted envelope. Without one: ordinary Matrix events every Matrix app understands.
+  let content;
+  if (key) content = { msgtype: 'm.notice', body: '🔒 Encrypted message', 'org.intersect.id': rec.id, 'org.intersect.enc': await encryptJson(key, payload, rec.id) };
+  else if (rec.type === 'text') content = { msgtype: 'm.text', body: rec.text, 'org.intersect.id': rec.id };
+  else if (rec.type === 'gif') content = { msgtype: 'm.text', body: rec.url, 'org.intersect.id': rec.id, 'org.intersect.p': payload };
+  else if (rec.type === 'loc') content = { msgtype: 'm.location', body: 'Location', geo_uri: `geo:${rec.lat},${rec.lon}`, 'org.intersect.id': rec.id };
+  else {
+    const mt = { image: 'm.image', video: 'm.video', voice: 'm.audio' }[rec.kind] || 'm.file';
+    content = { msgtype: mt, body: rec.name || 'file', filename: rec.name || undefined, url: rec.mxc, 'org.intersect.id': rec.id,
+      info: { mimetype: rec.mime || undefined, size: rec.size || undefined, ...(rec.w ? { w: rec.w, h: rec.h } : {}), ...(rec.dur ? { duration: Math.round(rec.dur * 1000) } : {}) } };
+    if (rec.kind === 'voice') content['org.matrix.msc3245.voice'] = {};
+    if (rec.grp) content['org.intersect.grp'] = { grp: rec.grp, gi: rec.gi, gn: rec.gn };
+  }
+  if (rec.reply && !key) content['org.intersect.reply'] = payload.reply;
+  await mx.send(roomId, 'm.room.message', content, rec.id);
+  rec.status = 'sent'; rec.progress = 1; rec.phase = '';
+  await db.msgPut(rec); updateRow(rec); updateSendBar();
+}
+async function mxCtrl(conv, payload) {
+  const roomId = mxRoomOf(conv), key = await mxKey(roomId), id = newId();
+  const p = { t: 'ctrl', ts: Date.now(), ...payload };
+  const content = key ? { 'org.intersect.id': id, 'org.intersect.enc': await encryptJson(key, p, id) } : { 'org.intersect.id': id, 'org.intersect.p': p };
+  try { await mx.send(roomId, 'org.intersect.ctrl', content, id); } catch {}
+}
+async function mxSetPassword(roomId, pw) {
+  const conv = MX + roomId;
+  if (!pw) { await db.keyDel(conv); return; }
+  await db.keySet(conv, (await deriveKeys(conv, pw)).key);
+  const key = await mxKey(roomId);
+  let changed = 0;
+  for (const r of await db.msgsByConv(conv, 100000)) {
+    if (r.type !== 'locked') continue;
+    try {
+      const p = await decryptJson(key, r.raw, r.id);
+      if (p.t === 'text') { Object.assign(r, { type: 'text', text: String(p.text || '') }); delete r.raw; await db.msgPut(r); changed++; }
+    } catch {}
+  }
+  if (changed) toast(`Unlocked ${changed} message${changed > 1 ? 's' : ''}`);
+}
+async function mxCreate(userId, pw) {
+  userId = userId.trim();
+  if (!/^@[^:\s]+:[^\s]+$/.test(userId)) throw new Error('Use the form @name:server.org');
+  const roomId = await mx.createDm(userId);
+  mxRooms[roomId] = { id: roomId, name: userId, peer: userId };
+  if (pw) await mxSetPassword(roomId, pw);
+  await mxSave(); renderSidebar();
+  mxName(userId).then((n) => { if (mxRooms[roomId] && n !== userId) { mxRooms[roomId].name = n; mxSave(); renderSidebar(); if (S.conv === MX + roomId) renderHead(S.conv); } });
+  return MX + roomId;
+}
+function openMatrixLogin(then) {
+  const hs = h('input', { class: 'input', placeholder: 'Homeserver, e.g. matrix.org (optional if you type @you:server)', autocomplete: 'off' });
+  const un = h('input', { class: 'input', placeholder: 'Matrix ID, e.g. @you:matrix.org', autocomplete: 'off' });
+  const pw = h('input', { class: 'input', type: 'password', placeholder: 'Matrix account password' });
+  const err = h('div', { class: 'err' });
+  const btn = h('button', { class: 'btn', type: 'submit' }, 'Log in');
+  const sh = openSheet('Log in to Matrix', h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = ''; btn.disabled = true; btn.textContent = 'Logging in…';
+    try { await mx.login(un.value, pw.value, hs.value); sh.close(); await mxStart(); toast('Matrix connected'); renderSidebar(); then && then(); }
+    catch (ex) { err.textContent = ex.status === 403 ? 'Wrong Matrix ID or password.' : ex.status === 0 ? 'Could not reach the homeserver.' : (ex.message || 'Login failed'); btn.disabled = false; btn.textContent = 'Log in'; }
+  } },
+    h('p', { class: 'muted' }, 'Your messages with other people go straight to your Matrix homeserver, not through this app’s server. Your Matrix password is sent only to your homeserver and is not stored here.'),
+    hs, un, pw, err, btn), { center: true });
+  un.focus();
+}
+function openMatrixNew() {
+  if (!mx.account()) return openMatrixLogin(openMatrixNew);
+  const who = h('input', { class: 'input', placeholder: '@friend:matrix.org', autocomplete: 'off' });
+  const pw = h('input', { class: 'input', type: 'password', placeholder: 'Chat password (optional, share it with them)' });
+  const err = h('div', { class: 'err' });
+  const btn = h('button', { class: 'btn', type: 'submit' }, 'Start chat');
+  const sh = openSheet('New chat (Matrix)', h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = ''; btn.disabled = true;
+    try { const conv = await mxCreate(who.value, pw.value); sh.close(); openConv(conv); }
+    catch (ex) { err.textContent = ex.status === 404 ? 'That user does not exist.' : (ex.message || 'Could not start the chat'); btn.disabled = false; }
+  } },
+    h('p', { class: 'muted' }, `Signed in as ${mx.account().userId}. The chat runs over the Matrix network. Without a chat password messages are readable by the homeservers; with one (you both enter the same password) they are encrypted on your device first.`),
+    who, pw, err, btn), { center: true });
+  who.focus();
+}
+function openInvite(id) {
+  const inv = mxInvites[id] || {};
+  const pw = h('input', { class: 'input', type: 'password', placeholder: 'Chat password (if they gave you one)' });
+  const sh = openSheet('Chat invitation', h('div', {},
+    h('p', {}, inv.by || 'Someone', ' invited you to chat.'), pw,
+    h('div', { class: 'row-flex', style: { marginTop: '10px' } },
+      h('button', { class: 'btn', style: { flex: 1 }, onclick: async () => { try { await mx.join(id); delete mxInvites[id]; await mxResolve(id); if (pw.value) await mxSetPassword(id, pw.value); await mxSave(); sh.close(); renderSidebar(); openConv(MX + id); } catch { toast('Could not join'); } } }, 'Accept'),
+      h('button', { class: 'btn ghost', style: { flex: 1 }, onclick: async () => { try { await mx.leave(id); } catch {} delete mxInvites[id]; await mxSave(); sh.close(); renderSidebar(); } }, 'Decline'))), { center: true });
+}
+function openMxChatMenu(conv) {
+  const id = mxRoomOf(conv), r = mxRooms[id] || {};
+  const sh = openSheet(r.name || 'Matrix chat', h('div', {},
+    h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openMxPassword(id); } }, 'Chat password'),
+    h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); clearLocalChat(conv); } }, 'Clear messages on this device'),
+    h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); mxDeleteChat(conv); } }, 'Delete chat')), { center: true });
+}
+function openMxPassword(id) {
+  const pw = h('input', { class: 'input', type: 'password', placeholder: 'Chat password' });
+  const sh = openSheet('Chat password', h('div', {},
+    h('p', { class: 'muted' }, 'Both people enter the same password. Messages are then encrypted on your device before they are sent over Matrix. Messages sent without a password stay readable by the homeservers.'),
+    pw,
+    h('div', { class: 'row-flex', style: { marginTop: '10px' } },
+      h('button', { class: 'btn', style: { flex: 1 }, onclick: async () => { if (!pw.value) return toast('Enter a password'); await mxSetPassword(id, pw.value); sh.close(); if (S.conv === MX + id) { renderChat(); renderHead(S.conv); } toast('Chat password set'); } }, 'Set'),
+      h('button', { class: 'btn ghost', style: { flex: 1 }, onclick: async () => { await mxSetPassword(id, ''); sh.close(); if (S.conv === MX + id) renderHead(S.conv); toast('Password removed — new messages are not encrypted'); } }, 'Remove'))), { center: true });
+  pw.focus();
+}
+
+// ======================================================= ⋮ menus, in-chat search, shared-media panel
+function popMenu(anchor, items) {
+  document.querySelectorAll('.pop').forEach((n) => n.remove());
+  const r = anchor.getBoundingClientRect();
+  const pop = h('div', { class: 'pop glass', style: { top: Math.round(r.bottom + 6) + 'px', right: Math.max(8, Math.round(innerWidth - r.right)) + 'px' } },
+    items.filter(Boolean).map(([icon, label, fn]) => h('button', { type: 'button', onclick: () => { pop.remove(); fn(); } }, h('span', { html: icon }), label)));
+  const off = (e) => { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } };
+  setTimeout(() => document.addEventListener('pointerdown', off, true), 0);
+  document.body.append(pop);
+}
+function sideMenu(e) {
+  popMenu(e.currentTarget, [
+    S.conv && !isNarrow() && [ic.search, 'Search in chat', openSearch],
+    [ic.gear, 'Settings', openSettings]]);
+}
+const isNarrow = () => matchMedia('(max-width: 820px)').matches;
+function chatMenu(e, conv) {
+  popMenu(e.currentTarget, [
+    [ic.search, 'Search in chat', openSearch],
+    [ic.image, 'Shared media', () => openMediaPanel()],
+    isMx(conv) && [ic.lock || ic.gear, 'Chat password', () => openMxPassword(mxRoomOf(conv))],
+    !S.me.isAdmin && [ic.close, isMx(conv) ? 'Delete chat' : 'Clear chat', () => (isMx(conv) ? mxDeleteChat(conv) : clearLocalChat(conv))],
+    !isMx(conv) && [muteText(conv) ? ic.bellOff : ic.bell, muteText(conv) ? 'Muted · change' : 'Mute notifications', () => openMuteSheet(conv)],
+    S.me.isAdmin && [ic.dotsV, 'Chat options', () => openChatMenu(conv)],
+    [ic.gear, 'Settings', openSettings]]);
+}
+
+let searchState = null;
+function closeSearch() {
+  if (!searchState) return;
+  searchState.bar.remove(); V.msgsEl.querySelectorAll('.hit').forEach((n) => n.classList.remove('hit', 'cur')); searchState = null;
+}
+function openSearch() {
+  if (!V.conv) return toast('Open a chat first');
+  if (searchState) { searchState.input.focus(); return; }
+  const input = h('input', { class: 'input', placeholder: 'Search this chat', autocomplete: 'off' });
+  const cnt = h('span', { class: 'muted scount' }, '');
+  const up = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Older match', html: ic.back, style: { transform: 'rotate(90deg)' } });
+  const down = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Newer match', html: ic.back, style: { transform: 'rotate(-90deg)' } });
+  const x = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close search', html: ic.close, onclick: closeSearch });
+  const bar = h('div', { class: 'searchbar glass' }, input, cnt, up, down, x);
+  headEl.after(bar);
+  const st = searchState = { bar, input, hits: [], i: -1, conv: V.conv };
+  const textOf = (r) => [r.text, r.name, r.title, r.type === 'loc' ? 'location' : ''].filter(Boolean).join(' ').toLowerCase();
+  const go = async (n) => {
+    if (!st.hits.length) { cnt.textContent = input.value ? '0' : ''; return; }
+    st.i = (n + st.hits.length) % st.hits.length; cnt.textContent = `${st.hits.length - st.i} / ${st.hits.length}`;
+    const rec = st.hits[st.i];
+    let row = V.msgsEl.querySelector(`.row[data-id="${rec.id}"]`) || (rec.grp && V.msgsEl.querySelector(`.row[data-grp="${rec.grp}"]`));
+    if (!row) { // older than what is on screen: load everything, then look again
+      const all = await db.msgsByConv(V.conv, 100000);
+      V.count = all.length; V.msgsEl.replaceChildren(h('div', { class: 'spacer' })); V.lastRec = null; V.recs.clear(); all.forEach((r) => addRow(r));
+      row = V.msgsEl.querySelector(`.row[data-id="${rec.id}"]`);
+    }
+    V.msgsEl.querySelectorAll('.hit').forEach((n) => n.classList.remove('hit', 'cur'));
+    for (const h2 of st.hits) V.msgsEl.querySelector(`.row[data-id="${h2.id}"]`)?.classList.add('hit');
+    if (row) { row.classList.add('hit', 'cur'); V.pinned = false; V.forceUntil = 0; row.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+  };
+  let t;
+  input.addEventListener('input', () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      const q = input.value.trim().toLowerCase();
+      st.hits = q ? (await db.msgsByConv(st.conv, 100000)).filter((r) => textOf(r).includes(q)) : [];
+      V.msgsEl.querySelectorAll('.hit').forEach((n) => n.classList.remove('hit', 'cur'));
+      if (!q) { cnt.textContent = ''; return; }
+      go(st.hits.length - 1); // newest match first
+    }, 180);
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(st.i - (e.shiftKey ? -1 : 1)); } else if (e.key === 'Escape') closeSearch(); });
+  up.onclick = () => go(st.i - 1); down.onclick = () => go(st.i + 1);
+  input.focus();
+}
+
+let mediaPanel = null;
+function closeMediaPanel() { if (!mediaPanel) return; const p = mediaPanel; mediaPanel = null; p.style.transform = ''; p.style.transition = ''; p.classList.remove('in'); setTimeout(() => p.remove(), 320); }
+// Builds the panel right away (so it can follow a finger) and fills it in as soon as the data is read.
+function openMediaPanel({ drag = false } = {}) {
+  if (!V.conv || mediaPanel) return;
+  const conv = V.conv;
+  const body = h('div', { class: 'mp-body' });
+  const tabs = [['media', 'Media'], ['links', 'Links'], ['files', 'Files']];
+  let media = [], files = [], links = [];
+  const show = (tab) => {
+    tabEls.forEach((b, i) => b.classList.toggle('on', tabs[i][0] === tab));
+    body.replaceChildren();
+    if (tab === 'media') {
+      if (!media.length) return body.append(h('div', { class: 'empty' }, 'No photos or videos yet'));
+      const grid = h('div', { class: 'mp-grid' });
+      body.append(grid);
+      for (const r of media) {
+        const cell = h('button', { class: 'mp-cell', type: 'button', 'aria-label': r.kind }, r.kind === 'video' ? h('span', { class: 'mp-play' }, '▶') : null);
+        grid.append(cell);
+        urlFor(r.id).then((u) => { if (!u) return cell.classList.add('gone'); cell.prepend(r.kind === 'image' ? h('img', { src: u, alt: '', loading: 'lazy' }) : h('video', { src: u + '#t=0.1', preload: 'metadata', muted: true, playsinline: true })); });
+        cell.onclick = () => { if (r.kind === 'image') openViewer(r); else { const u = urls.get(r.id); if (u) { const v = h('div', { class: 'lightbox', onclick: (e) => { if (e.target === v) v.remove(); } }, h('video', { src: u, controls: true, autoplay: true, playsinline: true, style: { maxWidth: '100%', maxHeight: '100%' } }), h('button', { class: 'vclose', type: 'button', html: ic.close, onclick: () => v.remove() })); document.body.append(v); } } };
+      }
+    } else if (tab === 'links') {
+      if (!links.length) return body.append(h('div', { class: 'empty' }, 'No links yet'));
+      for (const l of links) { let host = l.url; try { host = new URL(l.url).hostname; } catch {} body.append(h('a', { class: 'mp-link', href: l.url, target: '_blank', rel: 'noopener noreferrer' }, h('div', { class: 'fname' }, host), h('div', { class: 'fsize' }, l.url), h('div', { class: 'fsize' }, fmtDay(l.ts)))); }
+    } else {
+      if (!files.length) return body.append(h('div', { class: 'empty' }, 'No files yet'));
+      for (const r of files) body.append(h('a', { class: 'file mp-file', href: '#', onclick: async (e) => { e.preventDefault(); const u = await urlFor(r.id); if (!u) return toast('File expired'); const a = h('a', { href: u, download: r.name || 'file' }); document.body.append(a); a.click(); a.remove(); } },
+        h('div', { class: 'ficon', html: ic.file }), h('div', {}, h('div', { class: 'fname' }, r.name || 'File'), h('div', { class: 'fsize' }, fmtSize(r.size || 0) + ' · ' + fmtDay(r.ts)))));
+    }
+  };
+  const tabEls = tabs.map(([k, l]) => h('button', { class: 'mp-tab', type: 'button', onclick: () => show(k) }, l));
+  const panel = mediaPanel = h('aside', { class: 'mpanel glass' },
+    h('div', { class: 'mp-head' }, h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', html: ic.close, onclick: closeMediaPanel }), h('h3', {}, 'Shared')),
+    h('div', { class: 'mp-tabs' }, ...tabEls), body);
+  appEl.querySelector('.chat').append(panel);
+  if (!drag) requestAnimationFrame(() => panel.classList.add('in'));
+  db.msgsByConv(conv, 100000).then((all) => {
+    media = all.filter((r) => r.type === 'media' && (r.kind === 'image' || r.kind === 'video') && !r.expired).reverse();
+    files = all.filter((r) => r.type === 'media' && r.kind === 'file').reverse();
+    for (const r of all.slice().reverse()) if (r.type === 'text') for (const u of (r.text.match(/https?:\/\/[^\s<>"']+/g) || [])) links.push({ url: u.replace(/[.,;:!?)]+$/, ''), ts: r.ts });
+    show('media');
+  });
+  return panel;
+}
+// The panel follows the finger 1:1 while swiping (left opens, right closes) and settles with the finger's speed.
+function wireSwipe(chat) {
+  let x0 = 0, y0 = 0, t0 = 0, ok = false, mode = null, panel = null, w = 0, last = 0, lastT = 0, vel = 0;
+  const settle = (open) => {
+    if (!panel) return;
+    panel.style.transition = ''; panel.style.transform = '';
+    if (open) panel.classList.add('in'); else { const p = panel; if (mediaPanel === p) mediaPanel = null; p.classList.remove('in'); setTimeout(() => p.remove(), 320); }
+  };
+  chat.addEventListener('touchstart', (e) => {
+    const t = e.touches[0]; x0 = last = t.clientX; y0 = t.clientY; t0 = lastT = Date.now(); mode = null; vel = 0;
+    ok = e.touches.length === 1 && !!V.conv && !e.target.closest('.alb-track, .vkb, input, textarea, video, audio, .composer-wrap, .lightbox, .sheet-wrap, .searchbar, .mpanel .mp-body, .pop');
+    if (!ok && e.touches.length === 1 && mediaPanel && e.target.closest('.mpanel')) ok = true; // allow closing from inside the panel header/tabs
+  }, { passive: true });
+  chat.addEventListener('touchmove', (e) => {
+    if (!ok) return;
+    const t = e.touches[0], dx = t.clientX - x0, dy = t.clientY - y0, now = Date.now();
+    if (!mode) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) { ok = false; return; }   // it's a vertical scroll
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+      if (dx < 0 && !mediaPanel) { panel = openMediaPanel({ drag: true }); mode = 'open'; }
+      else if (dx > 0 && mediaPanel) { panel = mediaPanel; mode = 'close'; }
+      else if (dx > 0 && !mediaPanel && isNarrow() && appEl.classList.contains('in-chat')) { mode = 'back'; w = chat.offsetWidth || innerWidth; chat.style.transition = 'none'; sideEl.style.transition = 'none'; sideEl.style.visibility = 'visible'; sideEl.style.pointerEvents = 'none'; }
+      else { ok = false; return; }
+      if (mode !== 'back') { w = panel.offsetWidth || 340; panel.style.transition = 'none'; }
+    }
+    if (mode === 'back') {
+      const tx = Math.max(0, Math.min(w, dx));
+      chat.style.transform = `translateX(${tx}px)`; sideEl.style.opacity = String(tx / w);
+      if (now > lastT) { vel = 0.4 * vel + 0.6 * ((t.clientX - last) / (now - lastT)); last = t.clientX; lastT = now; }
+      return;
+    }
+    const tx = mode === 'open' ? Math.max(0, Math.min(w, w + dx)) : Math.max(0, Math.min(w, dx));
+    panel.style.transform = `translateX(${tx}px)`;
+    if (now > lastT) { vel = 0.4 * vel + 0.6 * ((t.clientX - last) / (now - lastT)); last = t.clientX; lastT = now; }
+  }, { passive: true });
+  const end = (e) => {
+    if (!ok || !mode) { ok = false; return; }
+    ok = false;
+    const t = (e.changedTouches && e.changedTouches[0]) || { clientX: last }, dx = t.clientX - x0;
+    if (mode === 'back') {
+      const tx = Math.max(0, Math.min(w, dx)), go = vel > 0.5 || tx > w * 0.4;
+      mode = null;
+      if (go) { // finish the slide-out from where the finger left it, so the chat never snaps back over the list (that swallowed the first tap)
+        chat.style.transition = 'transform .22s ease-out'; sideEl.style.transition = 'opacity .22s'; void chat.offsetWidth;
+        chat.style.transform = 'translateX(100%)'; sideEl.style.opacity = '1'; sideEl.style.pointerEvents = 'auto';
+        chat.style.pointerEvents = 'none';
+        history.back();
+        setTimeout(() => { chat.style.transition = chat.style.transform = chat.style.pointerEvents = ''; sideEl.style.transition = sideEl.style.opacity = sideEl.style.visibility = sideEl.style.pointerEvents = ''; }, 460);
+      } else {
+        chat.style.transition = ''; sideEl.style.transition = ''; void chat.offsetWidth;
+        chat.style.transform = ''; sideEl.style.opacity = ''; sideEl.style.visibility = ''; sideEl.style.pointerEvents = '';
+      }
+      return;
+    }
+    const tx = mode === 'open' ? Math.max(0, Math.min(w, w + dx)) : Math.max(0, Math.min(w, dx));
+    const open = Math.abs(vel) > 0.5 ? vel < 0 : tx < w * 0.5;
+    settle(open); mode = null;
+  };
+  chat.addEventListener('touchend', end, { passive: true });
+  chat.addEventListener('touchcancel', end, { passive: true });
+}
+
+// ======================================================= delete chats (long-press in the inbox, or ⋮ menu)
+function longPress(el, fn) {
+  let t, x = 0, y = 0, fired = 0;
+  const cancel = () => clearTimeout(t);
+  const fire = () => { if (Date.now() - fired < 1000) return; fired = Date.now(); el._lp = true; navigator.vibrate && navigator.vibrate(15); fn(); setTimeout(() => { el._lp = false; }, 600); };
+  el.addEventListener('touchstart', (e) => { x = e.touches[0].clientX; y = e.touches[0].clientY; cancel(); t = setTimeout(fire, 500); }, { passive: true });
+  el.addEventListener('touchmove', (e) => { if (Math.abs(e.touches[0].clientX - x) > 10 || Math.abs(e.touches[0].clientY - y) > 10) cancel(); }, { passive: true });
+  ['touchend', 'touchcancel'].forEach((ev) => el.addEventListener(ev, cancel, { passive: true }));
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); cancel(); fire(); });
+}
+function itemMenu(u) {
+  const conv = u.username;
+  if (S.me.isAdmin) return openChatMenu(conv);
+  if (isMx(conv)) return openMxChatMenu(conv);
+  const sh = openSheet(u.displayName || 'Chat', h('div', {}, h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); clearLocalChat(conv); } }, 'Clear chat')), { center: true });
+}
+async function clearLocalChat(conv) {
+  if (!confirm('Delete all messages of this chat from this device?')) return;
+  for (const r of await db.msgsByConv(conv, 100000)) { await db.msgDelete(r.id); await db.blobDel(r.id); urls.delete(r.id); }
+  if (S.conv === conv) renderChat();
+  renderSidebar();
+}
+async function mxDeleteChat(conv) {
+  const id = mxRoomOf(conv);
+  if (!confirm('Delete this chat? You leave the Matrix room and the messages are removed from this device.')) return;
+  try { await mx.leave(id); } catch {}
+  for (const m of await db.msgsByConv(conv, 100000)) { await db.msgDelete(m.id); await db.blobDel(m.id); }
+  await db.keyDel(conv); delete mxRooms[id]; await mxSave();
+  if (S.conv === conv) closeChat();
+  renderSidebar(); toast('Chat deleted');
+}
+
+
+// ======================================================= reply to a message
+const snipOf = (r) => r.type === 'text' ? r.text.replace(/\s+/g, ' ').slice(0, 80)
+  : r.type === 'gif' ? (r.kind === 'sticker' ? 'Sticker' : 'GIF')
+  : r.type === 'loc' ? '📍 Location'
+  : r.type === 'media' ? (r.kind === 'image' ? '📷 Photo' : r.kind === 'video' ? '🎬 Video' : r.kind === 'voice' ? '🎤 Voice message' : '📎 ' + (r.name || 'File'))
+  : 'Message';
+// reply info as it travels: by = who wrote the quoted message from the SENDER's point of view
+function cleanReply(r, fromMe) {
+  if (!r || typeof r !== 'object' || !cleanId(r.id)) return null;
+  return { id: cleanId(r.id), mineQuoted: fromMe ? r.by === 'me' : r.by === 'peer', snip: String(r.snip || '').slice(0, 80) };
+}
+function startReply(rec) {
+  V.replyTo = { id: rec.id, conv: rec.conv, mine: !!rec.mine, snip: snipOf(rec) };
+  const who = rec.mine ? 'yourself' : (rec.nick || profileOf(rec.conv).displayName || 'them');
+  replyBar.replaceChildren(h('div', { class: 'rb-body' }, h('div', { class: 'rb-who' }, 'Replying to ' + who), h('div', { class: 'rb-snip' }, V.replyTo.snip)),
+    h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Cancel reply', html: ic.close, onclick: clearReply }));
+  replyBar.style.display = '';
+  replyBar.querySelector('button').addEventListener('pointerdown', (e) => e.preventDefault());
+  if (!S.settings.vkb) inputEl.focus(); else inputEl.focus({ preventScroll: true });
+}
+function clearReply() { V.replyTo = null; if (replyBar) { replyBar.style.display = 'none'; replyBar.replaceChildren(); } }
+function quoteEl(rec) {
+  const rp = rec.reply;
+  const who = rp.mineQuoted ? 'You' : (rec.mine ? (profileOf(rec.conv).displayName || 'Them') : (rec.nick || profileOf(rec.conv).displayName || 'Them'));
+  const q = h('div', { class: 'quote', onclick: async (e) => {
+    e.stopPropagation();
+    let row = V.msgsEl.querySelector(`.row[data-id="${rp.id}"]`);
+    if (!row) { // older than what is on screen
+      const all = await db.msgsByConv(V.conv, 100000);
+      if (!all.some((r) => r.id === rp.id)) return toast('Original message is no longer available');
+      V.count = all.length; V.msgsEl.replaceChildren(h('div', { class: 'spacer' })); V.lastRec = null; V.recs.clear(); all.forEach((r) => addRow(r));
+      row = V.msgsEl.querySelector(`.row[data-id="${rp.id}"]`);
+    }
+    if (!row) return;
+    V.pinned = false; V.forceUntil = 0; row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1400);
+  } }, h('div', { class: 'q-who' }, who), h('div', { class: 'q-snip' }, rp.snip || 'Message'));
+  return q;
+}

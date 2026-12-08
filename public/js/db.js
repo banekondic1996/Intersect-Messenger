@@ -40,6 +40,7 @@ export const kvDel = (k) => tx('kv', 'readwrite', (s) => { s.delete(k); });
 
 export const keyGet = (u) => tx('keys', 'readonly', (s) => req(s.get(u)));
 export const keySet = (u, k) => tx('keys', 'readwrite', (s) => { s.put(k, u); });
+export const keyDel = (u) => tx('keys', 'readwrite', (s) => { s.delete(u); });
 export const keysClear = () => tx('keys', 'readwrite', (s) => { s.clear(); });
 
 export const msgPut = (m) => tx('msgs', 'readwrite', (s) => { s.put(m); });

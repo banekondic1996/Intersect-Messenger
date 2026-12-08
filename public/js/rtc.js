@@ -41,7 +41,8 @@ export function createRtc(env) {
     pc.ontrack = (e) => {
       if (!s.remoteEl) return;
       s.remoteEl.srcObject = e.streams[0] || new MediaStream([e.track]);
-      s.remoteEl.play().catch(() => {});
+      if (e.track.kind === 'video') setRemoteVideo(s, true);
+      s.remoteEl.play().catch(() => { const go = () => { s.remoteEl.play().catch(() => {}); document.removeEventListener('pointerdown', go, true); }; document.addEventListener('pointerdown', go, true); });
     };
     pc.onconnectionstatechange = () => {
       if (cur !== s) return;
@@ -90,6 +91,11 @@ export function createRtc(env) {
         if (early.size > 8) early.delete(early.keys().next().value);
         return;
       }
+      case 'roffer': if (mine && cur.kind === 'call' && cur.pc && cur.connected) onRenegOffer(cur, o); return;
+      case 'ranswer':
+        if (mine && cur.pc && cur.pc.signalingState === 'have-local-offer') { try { await cur.pc.setRemoteDescription({ type: 'answer', sdp: String(o.sdp) }); } catch {} }
+        return;
+      case 'vid': if (mine && cur.kind === 'call') setRemoteVideo(cur, !!o.on); return;
       case 'taken': if (ring && ring.sid === sid) dismissRing('Answered on another device'); return;
       case 'bye':
         if (mine) end(cur, { busy: 'They are busy', declined: 'Declined', noanswer: 'No answer' }[o.why] || (cur.kind === 'call' ? 'Call ended' : 'Transfer cancelled'), false);
@@ -97,9 +103,10 @@ export function createRtc(env) {
         return;
       case 'ft-offer': {
         const size = Number(o.size);
-        if (cur || ring) return void sig(conv, sid, { op: 'bye', why: 'busy' });
+        if (ring || (cur && cur.kind !== 'file')) return void sig(conv, sid, { op: 'bye', why: 'busy' });
+        if (cur) { for (let i = 0; cur && i < 40; i++) await new Promise((r) => setTimeout(r, 250)); if (cur) return void sig(conv, sid, { op: 'bye', why: 'busy' }); }
         if (!(size > 0) || size > P2P_MAX) return void sig(conv, sid, { op: 'bye' });
-        return incomingFile(conv, sid, { name: String(o.name || 'file').slice(0, 120), size, mime: String(o.mime || 'application/octet-stream').slice(0, 100) });
+        return incomingFile(conv, sid, { auto: !!o.auto && env.autoAccept(conv), name: String(o.name || 'file').slice(0, 120), size, mime: String(o.mime || 'application/octet-stream').slice(0, 100) });
       }
       case 'ft-ok':
         if (mine && cur.role === 'sender' && !cur.started) { cur.started = true; clearTimeout(cur.timer); cur.timer = setTimeout(() => end(cur, 'Could not connect', true), 25000); startSend(cur); }
@@ -114,7 +121,7 @@ export function createRtc(env) {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       video: video ? { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } : false,
     });
-    s.raw = raw; s.boost = boostAudio(raw, env.micGain ? env.micGain() : 1);
+    s.raw = raw; s.boost = await boostAudio(raw, env.micGain ? env.micGain() : 1, env.micPitch ? env.micPitch() : 0);
     return s.boost.stream;
   }
   const permMsg = (e) => (e && (e.name === 'NotAllowedError' || e.name === 'NotFoundError') ? 'Microphone/camera not available or permission denied' : 'Could not start the call');
@@ -158,25 +165,32 @@ export function createRtc(env) {
   }
 
   // ---------------------------------------------------------------- direct file transfer
-  async function sendFile(conv, file) {
-    if (!supported) return toast('Direct transfer is not supported in this browser');
-    if (cur || ring) return toast('Finish the current call or transfer first');
-    if (!isOnline(conv)) return toast('They are offline. Direct transfer needs both of you online.');
-    if (file.size > P2P_MAX) return toast(`Direct transfer is limited to ${fmtSize(P2P_MAX)} here`);
-    if (!(await env.keys(conv))[0]) return toast('Enter their password first');
-    const s = cur = { sid: newId(), conv, kind: 'file', role: 'sender', file };
-    showFile(s, file.name, `Waiting for ${env.name(conv)} to accept…`);
-    await sig(conv, s.sid, { op: 'ft-offer', name: file.name, size: file.size, mime: file.type || 'application/octet-stream' });
-    s.timer = setTimeout(() => { if (cur === s && !s.pc) end(s, 'No response', true); }, 45000);
+  // Resolves true when the file arrived, false when it could not be sent directly (caller may fall back to the normal path).
+  async function sendFile(conv, file, { auto = false, name } = {}) {
+    const fail = (m) => { if (!auto) toast(m); return false; };
+    if (!supported) return fail('Direct transfer is not supported in this browser');
+    for (let i = 0; cur && cur.kind === 'file' && i < 40; i++) await new Promise((r) => setTimeout(r, 250)); // queue behind a running transfer
+    if (cur || ring) return fail('Finish the current call or transfer first');
+    if (!isOnline(conv)) return fail('They are offline. Direct transfer needs both of you online.');
+    if (file.size > P2P_MAX) return fail(`Direct transfer is limited to ${fmtSize(P2P_MAX)} here`);
+    if (!(await env.keys(conv))[0]) return fail('Enter their password first');
+    const fname = name || file.name || 'file';
+    const s = cur = { sid: newId(), conv, kind: 'file', role: 'sender', file, fname, auto };
+    showFile(s, fname, auto ? 'Sending…' : `Waiting for ${env.name(conv)} to accept…`);
+    const done = new Promise((r) => { s.resolve = r; });
+    await sig(conv, s.sid, { op: 'ft-offer', name: fname, size: file.size, mime: file.type || 'application/octet-stream', auto });
+    s.timer = setTimeout(() => { if (cur === s && !s.pc) end(s, auto ? null : 'No response', true); }, auto ? 12000 : 45000);
+    return done;
   }
   function incomingFile(conv, sid, meta) {
     ring = { kind: 'file', conv, sid, meta };
+    if (meta.auto) return void acceptFile(); // both sides allow direct transfer: no prompt
     ringUI(ring, `${env.name(conv)} wants to send a file`, `${meta.name} · ${fmtSize(meta.size)} · direct device-to-device`, acceptFile);
   }
   async function acceptFile() {
     const r = ring; if (!r) return;
     clearRing();
-    const s = cur = { sid: r.sid, conv: r.conv, kind: 'file', role: 'receiver', meta: r.meta, parts: [], got: 0 };
+    const s = cur = { sid: r.sid, conv: r.conv, kind: 'file', role: 'receiver', meta: r.meta, parts: [], got: 0, auto: !!r.meta.auto };
     showFile(s, r.meta.name, 'Connecting…');
     s.timer = setTimeout(() => { if (cur === s && !s.connected) end(s, 'Could not connect', true); }, 25000);
     sig(r.conv, r.sid, { op: 'taken' }, true);
@@ -188,7 +202,7 @@ export function createRtc(env) {
       const dc = s.dc = pc.createDataChannel('file', { ordered: true });
       dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = LOW;
       dc.onopen = () => pump(s).catch(() => end(s, 'Transfer failed', true));
-      dc.onmessage = (e) => { if (e.data === 'ok' && !s.ended) { env.onFile({ conv: s.conv, id: s.sid, name: s.file.name, mime: s.file.type || 'application/octet-stream', size: s.file.size, blob: s.file, mine: true }); end(s, 'File sent ✓', false, 0, 900); } };
+      dc.onmessage = (e) => { if (e.data === 'ok' && !s.ended) { s.sentOk = true; env.onFile({ conv: s.conv, id: s.sid, name: s.fname || s.file.name, mime: s.file.type || 'application/octet-stream', size: s.file.size, blob: s.file, mine: true }); end(s, s.auto ? null : 'File sent ✓', false, 0, 900); } };
       await pc.setLocalDescription(await pc.createOffer());
       await sig(s.conv, s.sid, { op: 'offer', sdp: pc.localDescription.sdp });
     } catch { end(s, 'Transfer failed', true); }
@@ -233,15 +247,104 @@ export function createRtc(env) {
     })();
   }
 
+  // ---------------------------------------------------------------- video on/off and camera switching during a call
+  // Adding or removing the camera needs a new offer/answer round. "Perfect negotiation": the callee is polite and yields on collisions.
+  async function renegotiate(s) {
+    try {
+      s.making = true;
+      await s.pc.setLocalDescription(await s.pc.createOffer());
+      await sig(s.conv, s.sid, { op: 'roffer', sdp: s.pc.localDescription.sdp });
+    } catch {} finally { s.making = false; }
+  }
+  async function onRenegOffer(s, o) {
+    try {
+      const collision = s.making || s.pc.signalingState !== 'stable';
+      if (collision && s.role !== 'callee') return;          // impolite side ignores the colliding offer
+      if (collision) { try { await s.pc.setLocalDescription({ type: 'rollback' }); } catch {} }
+      await s.pc.setRemoteDescription({ type: 'offer', sdp: String(o.sdp) });
+      await s.pc.setLocalDescription(await s.pc.createAnswer());
+      await sig(s.conv, s.sid, { op: 'ranswer', sdp: s.pc.localDescription.sdp });
+    } catch {}
+  }
+  function setRemoteVideo(s, on) {
+    if (!s.remoteEl) return;
+    s.remoteEl.classList.toggle('hidden', !on);
+    s.ui && s.ui.classList.toggle('vid', on || s.vOn);
+    if (on) s.remoteEl.play().catch(() => {});
+  }
+  function setLocalVideoUI(s, on) {
+    s.vOn = on;
+    s.localEl.classList.toggle('hidden', !on);
+    s.ui.classList.toggle('vid', on || !s.remoteEl.classList.contains('hidden'));
+    s.camBtn && (s.camBtn.classList.toggle('off', !on), (s.camBtn.innerHTML = on ? ic.video : ic.videoOff));
+    s.flipBtn && s.flipBtn.classList.toggle('hidden', !on);
+  }
+  const videoSender = (s) => s.pc.getSenders().find((x) => x.track && x.track.kind === 'video');
+  async function openCamera(s, facing) {
+    const isTouchDev = navigator.maxTouchPoints > 0;
+    const v = isTouchDev ? { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } : { width: { ideal: 1280 }, height: { ideal: 720 } };
+    const st = await navigator.mediaDevices.getUserMedia({ video: v });
+    return st.getVideoTracks()[0];
+  }
+  async function toggleVideo(s) {
+    if (s.vBusy || s.ended) return;
+    s.vBusy = true;
+    try {
+      if (!s.vOn) {
+        s.facing = s.facing || 'user';
+        const t = await openCamera(s, s.facing);
+        s.extra = (s.extra || []).concat(t); s.vtrack = t;
+        s.stream.addTrack(t);
+        s.pc.addTrack(t, s.stream);
+        s.localEl.srcObject = s.stream; s.localEl.play().catch(() => {});
+        setLocalVideoUI(s, true);
+        await renegotiate(s);
+        sig(s.conv, s.sid, { op: 'vid', on: true });
+      } else {
+        const snd = videoSender(s);
+        s.stream.getVideoTracks().forEach((t) => { s.stream.removeTrack(t); t.stop(); });
+        if (snd) { try { s.pc.removeTrack(snd); } catch {} }
+        setLocalVideoUI(s, false);
+        await renegotiate(s);
+        sig(s.conv, s.sid, { op: 'vid', on: false });
+      }
+    } catch (e) { toast(e && e.name === 'NotAllowedError' ? 'Camera permission denied' : 'Could not switch the camera'); }
+    s.vBusy = false;
+  }
+  async function flipCamera(s) {
+    if (s.vBusy || !s.vOn) return;
+    s.vBusy = true;
+    try {
+      const old = s.stream.getVideoTracks()[0];
+      let t;
+      if (navigator.maxTouchPoints > 0) { s.facing = s.facing === 'environment' ? 'user' : 'environment'; t = await openCamera(s, s.facing); }
+      else { // desktop: cycle through the available cameras
+        const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+        if (cams.length < 2) { s.vBusy = false; return toast('Only one camera found'); }
+        const i = Math.max(0, cams.findIndex((d) => old && old.getSettings && d.deviceId === old.getSettings().deviceId));
+        t = (await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: cams[(i + 1) % cams.length].deviceId } } })).getVideoTracks()[0];
+      }
+      const snd = videoSender(s);
+      if (snd) await snd.replaceTrack(t);
+      if (old) { s.stream.removeTrack(old); old.stop(); }
+      s.stream.addTrack(t); s.extra = (s.extra || []).concat(t);
+      s.localEl.srcObject = s.stream;
+      s.localEl.classList.toggle('env', s.facing === 'environment');
+    } catch { toast('Could not switch the camera'); }
+    s.vBusy = false;
+  }
+
   // ---------------------------------------------------------------- teardown
   function end(s, msg, tell, why, closeDelay = 0) {
     if (!s || s.ended) return;
     s.ended = true;
     if (cur === s) cur = null;
+    if (s.resolve) s.resolve(!!s.sentOk);
     clearTimeout(s.timer); clearTimeout(s.dtimer); clearInterval(s.tick);
     if (tell) sig(s.conv, s.sid, why ? { op: 'bye', why } : { op: 'bye' });
     if (s.stream) s.stream.getTracks().forEach((t) => t.stop());
     if (s.raw) s.raw.getTracks().forEach((t) => t.stop());
+    if (s.extra) s.extra.forEach((t) => t.stop());
     if (s.boost) s.boost.close();
     setTimeout(() => { try { s.pc && s.pc.close(); } catch {} }, closeDelay);
     s.ui && s.ui.remove();
@@ -286,20 +389,50 @@ export function createRtc(env) {
     const remoteEl = h('video', { class: 'rv' + (s.video ? '' : ' hidden'), autoplay: true, playsinline: true });
     const localEl = h('video', { class: 'lv' + (s.video ? '' : ' hidden'), autoplay: true, playsinline: true });
     localEl.muted = true;
-    const st = h('div', { class: 'call-status' }, status);
-    const mic = h('button', { class: 'cbtn', 'aria-label': 'Mute', html: ic.mic, onclick: () => { const t = s.stream && s.stream.getAudioTracks()[0]; if (!t) return; t.enabled = !t.enabled; mic.classList.toggle('off', !t.enabled); mic.innerHTML = t.enabled ? ic.mic : ic.micOff; } });
-    const cam = s.video && h('button', { class: 'cbtn', 'aria-label': 'Camera', html: ic.video, onclick: () => { const t = s.stream && s.stream.getVideoTracks()[0]; if (!t) return; t.enabled = !t.enabled; cam.classList.toggle('off', !t.enabled); cam.innerHTML = t.enabled ? ic.video : ic.videoOff; } });
+    const st = h('div', { class: 'call-status', title: 'Tap for connection details' }, status);
+    const dg = h('pre', { class: 'call-diag hidden' });
+    st.onclick = () => { dg.classList.toggle('hidden'); if (!dg.classList.contains('hidden')) diag(s, dg); };
+    const mic = h('button', { class: 'cbtn', 'aria-label': 'Mute', html: ic.mic, onclick: (e) => { const t = s.stream && s.stream.getAudioTracks()[0]; if (!t) return; t.enabled = !t.enabled; mic.classList.toggle('off', !t.enabled); mic.innerHTML = t.enabled ? ic.mic : ic.micOff; } });
+    const cam = h('button', { class: 'cbtn' + (s.video ? '' : ' off'), 'aria-label': 'Camera on/off', html: s.video ? ic.video : ic.videoOff, onclick: (e) => { toggleVideo(s); } });
+    const flip = h('button', { class: 'cbtn' + (s.video ? '' : ' hidden'), 'aria-label': 'Switch camera', html: ic.flip, onclick: (e) => { flipCamera(s); } });
+    s.camBtn = cam; s.flipBtn = flip; s.vOn = !!s.video; s.facing = 'user';
     s.ui = h('div', { class: 'call' + (s.video ? ' vid' : '') }, h('div', { class: 'call-win' }, remoteEl, localEl,
-      h('div', { class: 'call-top' }, h('div', { class: 'call-name' }, env.name(s.conv)), st),
-      h('div', { class: 'call-btns' }, mic, cam, h('button', { class: 'cbtn red', 'aria-label': 'Hang up', html: ic.phone, onclick: () => end(s, 'Call ended', true) }))));
+      h('div', { class: 'call-top' }, h('div', { class: 'call-name' }, env.name(s.conv)), st, dg),
+      h('div', { class: 'call-btns' }, mic, cam, flip, h('button', { class: 'cbtn red', 'aria-label': 'Hang up', html: ic.phone, onclick: () => end(s, 'Call ended', true) }))));
     document.body.append(s.ui);
     s.remoteEl = remoteEl; s.localEl = localEl; s.setStatus = (t) => (st.textContent = t);
     try { navigator.wakeLock && navigator.wakeLock.request('screen').then((w) => { wake = w; }).catch(() => {}); } catch {}
   }
+  // Tap the call status to see what the connection is really doing (helps pin down one-sided or silent calls).
+  async function diag(s, el) {
+    while (cur === s && el.isConnected && !el.classList.contains('hidden')) {
+      const L = [];
+      try {
+        const pc = s.pc, lt = s.stream && s.stream.getAudioTracks()[0], rt = s.remoteEl && s.remoteEl.srcObject && s.remoteEl.srcObject.getAudioTracks()[0];
+        L.push(`conn ${pc.connectionState} · ice ${pc.iceConnectionState}`);
+        const stats = await pc.getStats(); let pair, out = 0, inn = 0, outP = 0, inP = 0; const cands = {};
+        stats.forEach((r) => {
+          if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands[r.id] = r;
+          if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) pair = r;
+          if (r.type === 'outbound-rtp' && r.kind === 'audio') { out += r.bytesSent || 0; outP += r.packetsSent || 0; }
+          if (r.type === 'inbound-rtp' && r.kind === 'audio') { inn += r.bytesReceived || 0; inP += r.packetsReceived || 0; }
+        });
+        const lc = pair && cands[pair.localCandidateId], rc = pair && cands[pair.remoteCandidateId];
+        L.push(pair ? `path ${lc ? lc.candidateType : '?'} → ${rc ? rc.candidateType : '?'} (${lc && lc.relayProtocol || lc && lc.protocol || ''})` : 'path: none yet');
+        L.push(`sent ${out} B / ${outP} pkts · received ${inn} B / ${inP} pkts`);
+        L.push(`my mic: ${lt ? (lt.enabled ? 'on' : 'muted') + ', ' + lt.readyState + (lt.muted ? ', no signal' : '') : 'none'} · mode ${s.boost ? s.boost.note : '-'}`);
+        L.push(`their audio: ${rt ? rt.readyState + (rt.muted ? ', muted' : '') : 'no track'} · player ${s.remoteEl.paused ? 'PAUSED' : 'playing'}`);
+      } catch (e) { L.push('n/a ' + (e && e.message)); }
+      el.textContent = L.join('\n');
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
   function showFile(s, name, status) {
     const st = h('div', { class: 'ring-sub' }, status);
     const bar = h('i', {});
-    s.ui = h('div', { class: 'ringing' }, h('div', { class: 'ring-card' },
+    if (s.auto) {
+      s.ui = h('div', { class: 'ft-chip' }, h('div', { class: 'ft-name' }, (s.role === 'sender' ? '↑ ' : '↓ ') + name), h('div', { class: 'countdown' }, bar), st, h('button', { class: 'ft-x', 'aria-label': 'Cancel', onclick: () => end(s, null, true), html: ic.close }));
+    } else s.ui = h('div', { class: 'ringing' }, h('div', { class: 'ring-card' },
       h('div', { class: 'ring-title' }, s.role === 'sender' ? 'Sending directly' : 'Receiving directly'), h('div', { class: 'ring-sub', style: { wordBreak: 'break-all' } }, name),
       h('div', { class: 'countdown' }, bar), st,
       h('div', { class: 'ring-btns' }, h('button', { class: 'btn ghost', onclick: () => end(s, 'Cancelled', true) }, 'Cancel'))));

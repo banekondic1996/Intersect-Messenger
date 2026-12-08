@@ -5,6 +5,17 @@ export const setCreds = (c) => { creds = c; };
 export const getCreds = () => creds;
 export const setDevice = (d) => { deviceId = d; };
 
+export const config = () => fetch('/api/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
+export const googleLogin = async (credential) => {
+  const r = await fetch('/api/auth/google', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential }) }).catch(() => null);
+  if (!r) throw new ApiError(0, 'offline');
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(r.status, d.error);
+  return d;
+};
+// true when authToken is the right password-derived token for this user (used when a Google session has to unlock chats)
+export const checkPassword = (username, authToken) => fetch('/api/me', { headers: { 'X-User': username, 'X-Auth': authToken }, cache: 'no-store' }).then((r) => r.ok).catch(() => false);
+
 export class ApiError extends Error {
   constructor(status, code) { super(code || String(status)); this.status = status; this.code = code; }
 }
@@ -21,6 +32,7 @@ async function call(method, path, body, opts = {}) {
       headers: headers(body && !(body instanceof Blob) ? { 'content-type': 'application/json' } : {}),
       body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
       cache: 'no-store',
+      signal: (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(opts.raw ? 120000 : 30000) : undefined, // a stalled request must never block the queue
       ...opts,
     });
   } catch {

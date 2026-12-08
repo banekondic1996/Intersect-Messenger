@@ -65,25 +65,63 @@ export function pickRecorderMime() {
   return c.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
 }
 
-// Microphone boost: run the audio through a gain stage (+ a soft compressor so loud peaks don't clip). Returns a new audio stream.
-export function boostAudio(stream, gain) {
+// Pitch shifter (delay-line "jungle" technique): two crossfading delay taps whose delay ramps up or down.
+// mult is a playback-rate offset: +0.5 = 1.5x higher, -0.5 = 0.5x (an octave lower).
+function makePitchShifter(ctx) {
+  const DELAY = 0.1, FADE = 0.05, BUF = 0.1, sr = ctx.sampleRate;
+  const mk = (fn) => { const l1 = Math.floor(BUF * sr), l2 = Math.floor((BUF - 2 * FADE) * sr), b = ctx.createBuffer(1, l1 + l2, sr), p = b.getChannelData(0); for (let i = 0; i < l1 + l2; i++) p[i] = i < l1 ? fn(i, l1) : 0; return b; };
+  const fadeLen = Math.floor(FADE * sr);
+  const fadeBuf = mk((i, l1) => (i < fadeLen ? Math.sqrt(i / fadeLen) : i >= l1 - fadeLen ? Math.sqrt(1 - (i - (l1 - fadeLen)) / fadeLen) : 1));
+  const downBuf = mk((i, l1) => i / l1), upBuf = mk((i, l1) => (l1 - i) / l1);
+  const src = (b) => { const n = ctx.createBufferSource(); n.buffer = b; n.loop = true; return n; };
+  const input = ctx.createGain(), output = ctx.createGain();
+  const mods = [src(downBuf), src(downBuf), src(upBuf), src(upBuf)], gains = mods.map(() => ctx.createGain());
+  const d1 = ctx.createDelay(1), d2 = ctx.createDelay(1);
+  mods.forEach((m, i) => { m.connect(gains[i]); gains[i].connect(i % 2 ? d2.delayTime : d1.delayTime); gains[i].gain.value = 0; });
+  const f1 = src(fadeBuf), f2 = src(fadeBuf), m1 = ctx.createGain(), m2 = ctx.createGain();
+  m1.gain.value = 0; m2.gain.value = 0; f1.connect(m1.gain); f2.connect(m2.gain);
+  input.connect(d1); input.connect(d2); d1.connect(m1); d2.connect(m2); m1.connect(output); m2.connect(output);
+  const t = ctx.currentTime + 0.05, t2 = t + BUF - FADE;
+  mods[0].start(t); mods[1].start(t2); mods[2].start(t); mods[3].start(t2); f1.start(t); f2.start(t2);
+  const setPitch = (m) => {
+    const up = m > 0, a = Math.abs(m);
+    gains[0].gain.value = gains[1].gain.value = up ? 0 : 0.5 * DELAY * a * 2;
+    gains[2].gain.value = gains[3].gain.value = up ? 0.5 * DELAY * a * 2 : 0;
+    d1.delayTime.value = d2.delayTime.value = 0;
+  };
+  setPitch(0);
+  return { input, output, setPitch };
+}
+
+// Microphone processing: gain (+ soft compressor so peaks don't clip) and optional pitch shift.
+// Async because the AudioContext must really be running; if the browser keeps it suspended the processed stream would be
+// silent, so in that case we fall back to the untouched microphone stream (a quiet-but-working call beats a dead one).
+export async function boostAudio(stream, gain, pitch = 0) {
+  const plain = { stream, ctx: null, note: 'raw', close() {} };
   const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC || !(gain > 1.01) || !stream.getAudioTracks().length) return { stream, close() {} };
-  const ctx = new AC();
-  const src = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
-  const g = ctx.createGain(); g.gain.value = Math.min(4, gain);
-  const comp = ctx.createDynamicsCompressor();
-  comp.threshold.value = -12; comp.knee.value = 12; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.2;
-  const dest = ctx.createMediaStreamDestination();
-  src.connect(g); g.connect(comp); comp.connect(dest);
-  ctx.resume && ctx.resume().catch(() => {});
-  return { stream: new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]), close() { try { ctx.close(); } catch {} } };
+  const shift = Math.abs(pitch) >= 0.02;
+  if (!AC || !(gain > 1.01 || shift) || !stream.getAudioTracks().length) return plain;
+  let ctx;
+  try { ctx = new AC({ latencyHint: 'interactive' }); } catch { return plain; }
+  try { if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 800))]); } catch {}
+  if (ctx.state !== 'running') { try { ctx.close(); } catch {} return { ...plain, note: 'ctx-' + ctx.state }; }
+  try {
+    const src = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+    const g = ctx.createGain(); g.gain.value = Math.min(4, Math.max(0.1, gain));
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -12; comp.knee.value = 12; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.2;
+    const dest = ctx.createMediaStreamDestination();
+    let node = src;
+    if (shift) { const ps = makePitchShifter(ctx); ps.setPitch(Math.max(-0.5, Math.min(0.5, pitch))); node.connect(ps.input); node = ps.output; }
+    node.connect(g); g.connect(comp); comp.connect(dest);
+    return { stream: new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]), ctx, note: 'boost', close() { try { ctx.close(); } catch {} } };
+  } catch { try { ctx.close(); } catch {} return { ...plain, note: 'ctx-error' }; }
 }
 
 export class VoiceRecorder {
-  async start(gain = 1) {
+  async start(gain = 1, pitch = 0) {
     this.raw = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-    this.boost = boostAudio(this.raw, gain);
+    this.boost = await boostAudio(this.raw, gain, pitch);
     this.stream = this.boost.stream;
     this.mime = pickRecorderMime();
     this.rec = new MediaRecorder(this.stream, this.mime ? { mimeType: this.mime } : undefined);

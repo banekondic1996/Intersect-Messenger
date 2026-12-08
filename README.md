@@ -1,8 +1,7 @@
-# <img width="48" height="48" alt="icon-48" src="https://github.com/user-attachments/assets/e81c1df6-8b89-4247-ac2e-3556e5c39ff3" /> Intersect Messenger
+# Intersect Messenger
 
 Private one-to-many chat PWA: you (admin) see a list of users, every user only sees a chat with you.
-Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (realtime pings) · Web Push. </br>
-Yes I know of Matrix protocol and those chat apps, but I choose to make it like so
+Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (realtime pings) · Web Push.
 
 ## Deploy (about 10 minutes)
 
@@ -23,6 +22,8 @@ npx wrangler secret put VAPID_PRIVATE_JWK # paste the JSON line it printed
 # 3. Secrets
 npx wrangler secret put SETUP_KEY         # any long random string, used once to create your owner account
 npx wrangler secret put KLIPY_KEY         # your KLIPY API key (https://klipy.com/developers)
+# optional, for "Log in with Google" (public value, not a secret; also fine as a [vars] entry):
+npx wrangler secret put GOOGLE_CLIENT_ID   # OAuth client ID of type "Web application"; add your site URL under Authorized JavaScript origins
 # optional, for calls / direct transfer through Cloudflare TURN (dashboard -> Realtime -> TURN -> create key):
 npx wrangler secret put TURN_KEY_ID
 npx wrangler secret put TURN_KEY_API_TOKEN
@@ -67,6 +68,15 @@ password ─PBKDF2(salt auth/username)─► authToken         → sent to serve
 * Direct transfers are stored only on the device that accepted them (the admin's other devices don't get a copy). If two admin devices ring, the first to answer wins.
 * A closed app can't ring; calls are not push-notified.
 
+## Log in with Google
+
+Set `GOOGLE_CLIENT_ID` (Google Cloud console → APIs & Services → Credentials → OAuth client ID, *Web application*, with your site's URL as an authorized JavaScript origin). The login screen then shows the Google button above "Log in as guest". The Worker verifies Google's signed ID token itself (RS256 against Google's public keys, audience and expiry checked) and never sees a Google password.
+
+* First sign-in creates a user named from the Google first + last name (accents removed) plus a random number, with the Google display name. The same Google account always maps to the same user.
+* Until a chat password is set, the chat key is derived from the **username** (the owner's devices derive it automatically). This is obscurity, not secrecy: the owner and the server operator can derive it. Settings → *Set chat password* switches to a real shared password; tell the owner the new one (chat menu → Enter their password).
+* Authentication for Google sessions uses a random server-issued token, so knowing a username never lets anyone log in. After a chat password is set, signing in with Google on another device asks for it to unlock the chats.
+* Re-run `npm run db:init` for the new `google_ids` and `tokens` tables.
+
 ## Guest room
 
 Settings → Guest room → *Allow guests* creates a special `guest` user. The login screen then offers **Log in as guest**: the visitor picks a nickname and joins one shared chat that appears in your list as "Guest room". Everyone in the room sees everyone's messages (delivered per device, deleted once all active devices have them; room history on the server is purged after 7 days). The room password is public by design, so it is not private from other guests or from anyone who reads the source; treat it as a public chat. Calls and direct transfers are disabled there. Turning the switch off deletes the account.
@@ -92,3 +102,19 @@ Photo ≤ 2.5 MB after client-side resize/recompress (GIF passthrough) · video 
 * Voice notes recorded as WebM (Android Chrome) need Safari 18.4+ to play on iOS.
 * Add a Cloudflare rate-limiting rule for `/api/me` to slow password guessing.
 * KLIPY response parsing is deliberately tolerant; verify GIF/sticker grids against your key once.
+
+
+## Updating an existing deployment
+This version adds a table (`echoes`, used to sync the admin's own messages between devices). Re-run the schema once, it is safe to repeat:
+
+    npx wrangler d1 execute intersect --remote --file schema.sql
+
+## Share into Intersect
+On Android (Chrome, installed app) Intersect appears in the system Share sheet for text, links, photos, videos and files. Re-install or update the app once so the new manifest is picked up. iOS Safari does not support Web Share Target, so Intersect cannot appear in the iOS share sheet.
+
+
+## Matrix chats (normal users)
+Normal users get an inbox like the owner: the owner chat (through this server) plus any number of Matrix chats. In Settings → Matrix they log in with their Matrix account (matrix.org or any homeserver; password login only) and start chats with the + button. Those messages go directly from the browser to the Matrix homeserver and never touch this server. Rooms are plain Matrix rooms (the app cannot read Matrix's own end-to-end encryption); an optional shared chat password (⋮ → Chat password) encrypts every message, photo and file with AES-GCM before it is sent. Notifications for Matrix chats only arrive while the app is open (no push through this server).
+
+## Call diagnostics
+During a call, tap the status line (timer) to show connection state, whether the route is direct or relayed, audio bytes sent/received and the microphone state.
