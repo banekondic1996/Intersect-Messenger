@@ -6,7 +6,8 @@ With Matrix protocol support and soon ability to deploy own Intersect server wit
 and ability to add users from other servers.</br></br>
 What makes this web app different for now is microphone pitch shift for calls/recordings to protect voice from AI cloning,</br>
 and virtual keyboard for more privacy. There was idea to add optional menstrual calendar, so others know is person chatty or not.</br>
-Native client has to be made to support earpiece speaker access, cause PWA's don't have access.</br>
+**Native client has to be made to support earpiece speaker access, cause PWA's don't have access.**</br>
+**There's bug when calling from my PC at least to smartphone, but calling from smartphone to PC works for some reason**</br>
 Matrix messaging has features like calling missing and isn't tested completely 
 
 
@@ -15,7 +16,7 @@ Matrix messaging has features like calling missing and isn't tested completely
 
 
 
-## One-click deploy
+## One-click deploy (made it not so hard to deploy)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/banekondic1996/Intersect-Messenger)
 
