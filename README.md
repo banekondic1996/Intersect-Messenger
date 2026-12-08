@@ -8,7 +8,7 @@ and virtual keyboard for more privacy (not tested on ios). There was idea to add
 **Native client has to be made to support earpiece speaker access, cause PWA's don't have access.**</br>
 **There's bug when calling from my PC at least to smartphone, but calling from smartphone to PC works for some reason**</br>
 Log in via Matrix so you don't use Cloudflare workers limits, for calls/files Cloudflare TURN server with 1TB month bandwidth will be used.
-Also klipy gifs and stickers API are on the Intersect server</br>
+Also klipy gifs and stickers API keys are on the Intersect server</br>
 Glass UI is disabled by default, because of the performance, use it only on PC. </br>
 Virtual keyboard is just to prevent keystrokes being collected by OS, even though browsers might have AI in them and analyse text like they do. There's option </br>
 to send text as image, so AI has to OCR it and use CPU to do it, so at least it makes it spend more resources to spy on you. </br>
