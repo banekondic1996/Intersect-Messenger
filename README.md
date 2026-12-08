@@ -11,7 +11,8 @@ Log in via Matrix so you don't use Cloudflare workers limits, for calls/files Cl
 Glass UI is disabled by default, because of the performance, use it only on PC. </br>
 Virtual keyboard is just to prevent keystrokes being collected by OS, even though browsers might have AI in them and analyse text like they do. There's option </br>
 to send text as image, so AI has to OCR it and use CPU to do it, so at least it makes it spend more resources to spy on you. </br>
-As for chat encryption, both can users reach agreement on password in person so password can't be collected on first exchange like other services. 
+As for chat encryption, both can users reach agreement on password in person so password can't be collected on first exchange like other services. </br>
+Yes Matrix is encrypted, but how can i know first key exchange is not collected (i cant!)
 
 
 ## The App: 
