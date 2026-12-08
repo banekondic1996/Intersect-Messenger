@@ -2,8 +2,7 @@
 
 Private chat PWA web app (self hosted with Matrix protocol support)</br>
 Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (real-time pings) · Web Push.</br>
-With Matrix protocol support and soon ability to deploy own Intersect server with 1 click deploy to Cloudflare,</br>
-and ability to add users from other servers.</br></br>
+</br>
 What makes this web app different for now is microphone pitch shift for calls/recordings to protect voice from AI cloning,</br>
 and virtual keyboard for more privacy. There was idea to add optional menstrual calendar, so others know is person chatty or not.</br>
 **Native client has to be made to support earpiece speaker access, cause PWA's don't have access.**</br>
