@@ -113,12 +113,7 @@ This version adds a table (`echoes`, used to sync the admin's own messages betwe
 
     npx wrangler d1 execute intersect --remote --file schema.sql
 
-## Share into Intersect
-On Android (Chrome, installed app) Intersect appears in the system Share sheet for text, links, photos, videos and files. Re-install or update the app once so the new manifest is picked up. iOS Safari does not support Web Share Target, so Intersect cannot appear in the iOS share sheet.
-
 
 ## Matrix chats (normal users)
 Normal users get an inbox like the owner: the owner chat (through this server) plus any number of Matrix chats. In Settings → Matrix they log in with their Matrix account (matrix.org or any homeserver; password login only) and start chats with the + button. Those messages go directly from the browser to the Matrix homeserver and never touch this server. Rooms are plain Matrix rooms (the app cannot read Matrix's own end-to-end encryption); an optional shared chat password (⋮ → Chat password) encrypts every message, photo and file with AES-GCM before it is sent. Notifications for Matrix chats only arrive while the app is open (no push through this server).
 
-## Call diagnostics
-During a call, tap the status line (timer) to show connection state, whether the route is direct or relayed, audio bytes sent/received and the microphone state.
