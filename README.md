@@ -11,7 +11,7 @@ Log in via Matrix so you don't use Cloudflare workers limits, for calls/files Cl
 Also klipy gifs and stickers API keys are on the Intersect server</br>
 Glass UI is disabled by default, because of the performance, use it only on PC. </br>
 Virtual keyboard is just to prevent keystrokes being collected by OS, even though browsers might have AI in them and analyse text like they do. There's option </br>
-to send text as image, so AI has to OCR it and use CPU to do it, so at least it makes it spend more resources to spy on you. </br>
+to send text as image, so AI has to OCR it and use CPU to do it, so at least it makes it spend more resources to spy on you. It isn't tested on iphone devices </br>
 As for chat encryption, both can users reach agreement on password in person so password can't be collected on first exchange like other services. </br>
 Yes Matrix is encrypted, but how can i know first key exchange is not collected (i cant!) </br>
 Either way, this app still doesn't have native client and Gemini can see the screen if it want's on Android
