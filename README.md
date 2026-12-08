@@ -4,7 +4,7 @@ Private chat PWA web app (self hosted with Matrix protocol support)</br>
 Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (real-time pings) · Web Push.</br>
 </br>
 What makes this web app different for now is microphone pitch shift for calls/recordings to protect voice from AI cloning,</br>
-and virtual keyboard for more privacy. There was idea to add optional menstrual calendar, so others know is person chatty or not.</br>
+and virtual keyboard for more privacy (not tested on ios). There was idea to add optional menstrual calendar, so others know is person chatty or not.</br>
 **Native client has to be made to support earpiece speaker access, cause PWA's don't have access.**</br>
 **There's bug when calling from my PC at least to smartphone, but calling from smartphone to PC works for some reason**</br>
 Log in via Matrix so you don't use Cloudflare workers limits, for calls/files Cloudflare TURN server with 1TB month bandwidth will be used (next version) </br>
