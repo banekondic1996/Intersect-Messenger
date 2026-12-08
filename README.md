@@ -2,6 +2,7 @@
 
 Private one-to-many chat PWA: you (admin) see a list of users, every user only sees a chat with you.
 Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · Durable Object (realtime pings) · Web Push.
+With Matrix protocol support and soon ability to deploy own Intersect server with 1 click deploy to Cloudflare and ability to add users from other servers
 
 ## Deploy (about 10 minutes)
 
