@@ -5,7 +5,14 @@ Cloudflare Workers (API + static PWA) · D1 (queue) · R2 (encrypted media) · D
 With Matrix protocol support and soon ability to deploy own Intersect server with 1 click deploy to Cloudflare,</br>
 and ability to add users from other servers.</br></br>
 What makes this web app different for now is microphone pitch shift for calls/recordings to protect voice from AI cloning,</br>
-and virtual keyboard for more privacy. Native client has to be made to support earpiece speaker access, cause PWA's don't have access
+and virtual keyboard for more privacy. Native client has to be made to support earpiece speaker access, cause PWA's don't have access.</br>
+Matrix messaging has features like calling missing and isn't tested completely 
+
+
+## The App: 
+<img width="240" height="532" alt="GIF-25256f341f698275d2e9a49370015a52" src="https://github.com/user-attachments/assets/dc1ad378-0155-4455-a6f4-93ffb095a2ba" />
+
+
 
 ## One-click deploy
 
