@@ -41,8 +41,9 @@ export function createMatrix({ load, save }) {
   async function discover(domain) {
     const explicit = /^https?:\/\//i.test(String(domain || '').trim()) ? String(domain).trim().replace(/\/+$/, '') : null; // self-hosted / testing: full URL
     if (explicit) return explicit;
-    domain = String(domain || '').trim().replace(/\/+$/, '');
-    if (!domain) throw new MxError(0, 'M_BAD', 'Enter your homeserver');
+    domain = String(domain || '').trim().replace(/\/+$/, '').toLowerCase();
+    if (!domain) domain = 'matrix.org';
+    if (domain === 'matrix.org') return 'https://matrix-client.matrix.org'; // well-known lookup is not needed (and matrix.org itself serves no client API)
     try {
       const r = await fetch(`https://${domain}/.well-known/matrix/client`);
       if (r.ok) { const j = await r.json(); const b = j && j['m.homeserver'] && j['m.homeserver'].base_url; if (b) return b.replace(/\/+$/, ''); }
@@ -57,8 +58,10 @@ export function createMatrix({ load, save }) {
     let user = String(userInput || '').trim(), domain = String(hsInput || '').trim();
     const m = /^@?([^:]+):(.+)$/.exec(user);
     if (m) { user = m[1]; if (!domain) domain = m[2]; }
+    user = user.replace(/^@/, '').toLowerCase();
     const hs = await discover(domain);
-    const r = await req('POST', '/_matrix/client/v3/login', { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password, initial_device_display_name: 'Intersect' }, { auth: false, hs });
+    let r;
+    try { r = await req('POST', '/_matrix/client/v3/login', { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password, initial_device_display_name: 'Intersect' }, { auth: false, hs }); } catch (e) { e.hs = hs.replace(/^https?:\/\//, ''); throw e; }
     st = { hs: (r.well_known && r.well_known['m.homeserver'] && r.well_known['m.homeserver'].base_url || hs).replace(/\/+$/, ''), userId: r.user_id, token: r.access_token, since: null };
     await save(st);
     return account();

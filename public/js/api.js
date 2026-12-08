@@ -59,13 +59,16 @@ export const api = {
   changePassword: (authToken) => call('POST', '/api/password', { authToken }),
   pushTest: (delay = 0) => call('POST', '/api/push/test' + (delay ? `?delay=${delay}` : '')),
   rtcIce: () => call('GET', '/api/rtc/ice'),
+  rtcIcePublic: () => fetch('/api/rtc/ice-public', { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error('ice'); return r.json(); }),
   ack: (ids) => call('POST', '/api/ack', { ids }),
   retract: (id) => call('DELETE', `/api/messages/${id}`),
   subscribe: (sub) => call('POST', '/api/push/subscribe', { sub }),
   unsubscribe: (endpoint) => call('POST', '/api/push/unsubscribe', { endpoint }),
   mute: (conv, ms) => call('POST', '/api/mute', { conv, ms }),
   mutes: () => call('GET', '/api/mutes'),
-  klipy: (type, action, params) => call('GET', `/api/klipy/${type}/${action}?${new URLSearchParams(params)}`),
+  klipy: (type, action, params) => (getCreds()
+    ? call('GET', `/api/klipy/${type}/${action}?${new URLSearchParams(params)}`)
+    : fetch(`/api/klipy-public/${type}/${action}?${new URLSearchParams(params)}`).then(async (r) => { const d = await r.json().catch(() => ({})); if (!r.ok) { const e = new Error(d.error || 'klipy'); e.code = d.error; e.status = r.status; throw e; } return d; })),
   download: async (conv, id) => {
     const res = await call('GET', `/api/media/${conv}/${id}`, undefined, { raw: true });
     if (!res.ok) throw new ApiError(res.status, 'gone');

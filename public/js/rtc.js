@@ -121,7 +121,7 @@ export function createRtc(env) {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       video: video ? { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } : false,
     });
-    s.raw = raw; s.boost = await boostAudio(raw, env.micGain ? env.micGain() : 1, env.micPitch ? env.micPitch() : 0);
+    s.raw = raw; s.boost = await boostAudio(raw, env.micGain ? env.micGain() : 1, env.micPitch ? env.micPitch() : 0, true);
     return s.boost.stream;
   }
   const permMsg = (e) => (e && (e.name === 'NotAllowedError' || e.name === 'NotFoundError') ? 'Microphone/camera not available or permission denied' : 'Could not start the call');
@@ -245,6 +245,24 @@ export function createRtc(env) {
         await sig(s.conv, s.sid, { op: 'answer', sdp: pc.localDescription.sdp });
       } catch { end(s, 'Transfer failed', true); }
     })();
+  }
+
+  function openMicPanel(s) {
+    if (!s.ui || s.ui.querySelector('.mic-pop')) return;
+    const b = s.boost || {};
+    const gain = h('input', { type: 'range', class: 'range', min: 1, max: 4, step: 0.05, value: env.micGain ? env.micGain() : 1 });
+    const pitch = h('input', { type: 'range', class: 'range', min: -0.5, max: 0.5, step: 0.05, value: env.micPitch ? env.micPitch() : 0 });
+    const gl = h('div', { class: 'muted' }), pl = h('div', { class: 'muted' });
+    const paint = () => { gl.textContent = 'Boost: ' + Math.round(gain.value * 100) + '%'; pl.textContent = 'Pitch: ' + (Number(pitch.value) > 0 ? '+' : '') + Number(pitch.value).toFixed(2); };
+    gain.oninput = () => { paint(); b.setGain && b.setGain(Number(gain.value)); };
+    pitch.oninput = () => { paint(); b.setPitch && b.setPitch(Number(pitch.value)); };
+    const save = () => env.setMic && env.setMic({ gain: Number(gain.value), pitch: Number(pitch.value) });
+    gain.onchange = pitch.onchange = save;
+    const pop = h('div', { class: 'mic-pop' }, gl, gain, pl, pitch, !b.setGain && h('div', { class: 'muted' }, 'Not available on this device'));
+    paint();
+    const close = (e) => { if (e && pop.contains(e.target)) return; pop.remove(); document.removeEventListener('pointerdown', close, true); };
+    setTimeout(() => document.addEventListener('pointerdown', close, true), 50);
+    s.ui.append(pop);
   }
 
   // ---------------------------------------------------------------- video on/off and camera switching during a call
@@ -392,7 +410,12 @@ export function createRtc(env) {
     const st = h('div', { class: 'call-status', title: 'Tap for connection details' }, status);
     const dg = h('pre', { class: 'call-diag hidden' });
     st.onclick = () => { dg.classList.toggle('hidden'); if (!dg.classList.contains('hidden')) diag(s, dg); };
-    const mic = h('button', { class: 'cbtn', 'aria-label': 'Mute', html: ic.mic, onclick: (e) => { const t = s.stream && s.stream.getAudioTracks()[0]; if (!t) return; t.enabled = !t.enabled; mic.classList.toggle('off', !t.enabled); mic.innerHTML = t.enabled ? ic.mic : ic.micOff; } });
+    const mic = h('button', { class: 'cbtn', 'aria-label': 'Mute', html: ic.mic, onclick: (e) => { if (mic._lp) { mic._lp = false; return; } const t = s.stream && s.stream.getAudioTracks()[0]; if (!t) return; t.enabled = !t.enabled; mic.classList.toggle('off', !t.enabled); mic.innerHTML = t.enabled ? ic.mic : ic.micOff; } });
+    // Hold the microphone button: live boost / pitch sliders
+    let lpT = 0;
+    mic.addEventListener('pointerdown', () => { clearTimeout(lpT); lpT = setTimeout(() => { mic._lp = true; openMicPanel(s); }, 450); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => mic.addEventListener(ev, () => clearTimeout(lpT)));
+    mic.addEventListener('contextmenu', (e) => e.preventDefault());
     const cam = h('button', { class: 'cbtn' + (s.video ? '' : ' off'), 'aria-label': 'Camera on/off', html: s.video ? ic.video : ic.videoOff, onclick: (e) => { toggleVideo(s); } });
     const flip = h('button', { class: 'cbtn' + (s.video ? '' : ' hidden'), 'aria-label': 'Switch camera', html: ic.flip, onclick: (e) => { flipCamera(s); } });
     s.camBtn = cam; s.flipBtn = flip; s.vOn = !!s.video; s.facing = 'user';
@@ -444,7 +467,7 @@ export function createRtc(env) {
 
   // ---------------------------------------------------------------- presence
   const peek = (conv) => env.send({ t: 'peek', to: conv });
-  const isOnline = (conv) => { const p = presence.get(conv); return !!(p && p.online); };
+  const isOnline = (conv) => (env.alwaysOnline && env.alwaysOnline(conv)) || !!(presence.get(conv) || {}).online;
   return {
     supported,
     startCall, sendFile, peek, isOnline,

@@ -140,10 +140,34 @@ async function handleApi(request, env, ctx) {
   const path = url.pathname;
   const method = request.method;
 
+  // TURN for Matrix calls from people who have no account on this server (Matrix-only login). Short-lived credentials, light rate limit per IP.
+  if (path === '/api/rtc/ice-public' && method === 'GET') {
+    const ip = request.headers.get('CF-Connecting-IP') || 'x', now = Date.now();
+    const rl = (globalThis.__iceRl ||= new Map()); const hits = (rl.get(ip) || []).filter((t) => now - t < 600000);
+    if (hits.length >= 12) return json({ error: 'slow down' }, 429);
+    hits.push(now); rl.set(ip, hits); if (rl.size > 2000) rl.clear();
+    return iceResponse(env, 3600, { 'Access-Control-Allow-Origin': '*' });
+  }
+  // GIF/sticker search for Matrix-only users (no account here). Same proxy, rate limited per IP.
+  const kp = path.match(/^\/api\/klipy-public\/(gifs|stickers)\/(trending|search)$/);
+  if (kp && method === 'GET') {
+    if (!env.KLIPY_KEY) return err(503, 'klipy_not_configured');
+    const ip = request.headers.get('CF-Connecting-IP') || 'x', now = Date.now();
+    const rl = (globalThis.__kpRl ||= new Map()); const hits = (rl.get(ip) || []).filter((t) => now - t < 600000);
+    if (hits.length >= 80) return json({ error: 'slow down' }, 429);
+    hits.push(now); rl.set(ip, hits); if (rl.size > 2000) rl.clear();
+    const up = new URL(`https://api.klipy.com/api/v1/${encodeURIComponent(env.KLIPY_KEY)}/${kp[1]}/${kp[2]}`);
+    const q = url.searchParams.get('q'); if (q) up.searchParams.set('q', q.slice(0, 80));
+    up.searchParams.set('page', String(Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1)));
+    up.searchParams.set('per_page', String(Math.min(36, parseInt(url.searchParams.get('per_page') || '24', 10) || 24)));
+    up.searchParams.set('customer_id', (await sha256hex(ip)).slice(0, 32));
+    const res = await fetch(up.toString(), { headers: { accept: 'application/json' } });
+    return new Response(res.body, { status: res.status, headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=60', 'Access-Control-Allow-Origin': '*' } });
+  }
   // Public settings the login screen needs
   if (path === '/api/config' && method === 'GET') {
     const g = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(ROOM).first();
-    return new Response(JSON.stringify({ app: 'intersect', google: env.GOOGLE_CLIENT_ID || null, guest: !!g }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
+    return new Response(JSON.stringify({ app: 'intersect', google: env.GOOGLE_CLIENT_ID || null, guest: false }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
   }
 
   // Sign in with Google: verifies the ID token, creates the account on first use, returns a server-issued token.
@@ -453,21 +477,7 @@ async function handleApi(request, env, ctx) {
     await env.DB.prepare('DELETE FROM push_subs WHERE endpoint = ? AND username = ?').bind(String(b.endpoint || ''), me.username).run();
     return json({ ok: true });
   }
-  // ICE servers for WebRTC calls / direct transfers: Cloudflare TURN (if configured) + free public STUN as fallback.
-  if (path === '/api/rtc/ice' && method === 'GET') {
-    const stun = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
-    if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return json({ iceServers: stun, turn: false });
-    try {
-      const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`, {
-        method: 'POST', headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 14400 }),
-      });
-      if (!r.ok) throw new Error('turn ' + r.status);
-      const d = await r.json();
-      const list = Array.isArray(d.iceServers) ? d.iceServers : d.iceServers ? [d.iceServers] : [];
-      if (!list.length) throw new Error('empty');
-      return json({ iceServers: [...list, ...stun], turn: true });
-    } catch { return json({ iceServers: stun, turn: false }); }
-  }
+  if (path === '/api/rtc/ice' && method === 'GET') return iceResponse(env, 14400);
 
   // Diagnostics: sends a real push to this user's own subscriptions and reports what the push service answered.
   if (path === '/api/push/test' && method === 'POST') {
@@ -542,6 +552,23 @@ function ensureReady(env) {
   })().catch((e) => { readyP = null; throw e; }));
 }
 const withKeys = (env) => (genVapid ? Object.assign(Object.create(env), genVapid) : env);
+
+// ICE servers for WebRTC calls / direct transfers: Cloudflare TURN (if configured) + free public STUN as fallback.
+async function iceResponse(env, ttl, extra = {}) {
+  const stun = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+  const out = (o) => new Response(JSON.stringify(o), { headers: { 'content-type': 'application/json', 'Cache-Control': 'no-store', ...extra } });
+  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return out({ iceServers: stun, turn: false });
+  try {
+    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`, {
+      method: 'POST', headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl }),
+    });
+    if (!r.ok) throw new Error('turn ' + r.status);
+    const d = await r.json();
+    const list = Array.isArray(d.iceServers) ? d.iceServers : d.iceServers ? [d.iceServers] : [];
+    if (!list.length) throw new Error('empty');
+    return out({ iceServers: [...list, ...stun], turn: true });
+  } catch { return out({ iceServers: stun, turn: false }); }
+}
 
 export default {
   async fetch(request, env0, ctx) {

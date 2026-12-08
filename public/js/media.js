@@ -96,11 +96,11 @@ function makePitchShifter(ctx) {
 // Microphone processing: gain (+ soft compressor so peaks don't clip) and optional pitch shift.
 // Async because the AudioContext must really be running; if the browser keeps it suspended the processed stream would be
 // silent, so in that case we fall back to the untouched microphone stream (a quiet-but-working call beats a dead one).
-export async function boostAudio(stream, gain, pitch = 0) {
+export async function boostAudio(stream, gain, pitch = 0, live = false) {
   const plain = { stream, ctx: null, note: 'raw', close() {} };
   const AC = window.AudioContext || window.webkitAudioContext;
   const shift = Math.abs(pitch) >= 0.02;
-  if (!AC || !(gain > 1.01 || shift) || !stream.getAudioTracks().length) return plain;
+  if (!AC || !(live || gain > 1.01 || shift) || !stream.getAudioTracks().length) return plain;
   let ctx;
   try { ctx = new AC({ latencyHint: 'interactive' }); } catch { return plain; }
   try { if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 800))]); } catch {}
@@ -111,10 +111,20 @@ export async function boostAudio(stream, gain, pitch = 0) {
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -12; comp.knee.value = 12; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.2;
     const dest = ctx.createMediaStreamDestination();
-    let node = src;
-    if (shift) { const ps = makePitchShifter(ctx); ps.setPitch(Math.max(-0.5, Math.min(0.5, pitch))); node.connect(ps.input); node = ps.output; }
-    node.connect(g); g.connect(comp); comp.connect(dest);
-    return { stream: new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]), ctx, note: 'boost', close() { try { ctx.close(); } catch {} } };
+    let ps = null, shifted = false;
+    const route = (p) => { // pitch shifter is only in the path while it is needed (keeps the voice clean at 0)
+      const on = Math.abs(p) >= 0.02;
+      if (on && !ps) ps = makePitchShifter(ctx);
+      if (on) ps.setPitch(Math.max(-0.5, Math.min(0.5, p)));
+      if (on === shifted) return;
+      try { src.disconnect(); } catch {} if (ps && shifted) { try { ps.output.disconnect(); } catch {} }
+      if (on) { src.connect(ps.input); ps.output.connect(g); } else src.connect(g);
+      shifted = on;
+    };
+    route(shift ? pitch : 0);
+    g.connect(comp); comp.connect(dest);
+    return { stream: new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]), ctx, note: 'boost', close() { try { ctx.close(); } catch {} },
+      setGain(v) { g.gain.value = Math.min(4, Math.max(0.1, v)); }, setPitch: route };
   } catch { try { ctx.close(); } catch {} return { ...plain, note: 'ctx-error' }; }
 }
 

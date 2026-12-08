@@ -78,16 +78,32 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') settle();
     if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+    if (document.visibilityState === 'visible' && !getCreds() && S.me && S.me.matrixOnly) flushOutbox();
     if (document.visibilityState === 'visible' && getCreds()) { if (Date.now() - hiddenAt > 20000 && S.ws && !document.querySelector('.call')) { const old = S.ws; S.ws = null; try { old.close(); } catch {} } connectWS(); pullInbox(); flushOutbox(); if (S.conv) markRead(S.conv); if (Date.now() - lastProfiles > 300000) { lastProfiles = Date.now(); refreshProfiles(); } }
   });
   window.addEventListener('online', () => { connectWS(); pullInbox(); flushOutbox(); });
+  setInterval(() => { if (S.me && S.me.matrixOnly && !getCreds()) flushOutbox(); }, 20000); // retry Matrix messages that were queued while offline
   // Request budget: the live socket tells us when something new arrived, so polling is only a safety net (5 min while the
   // socket is up, 30 s only while it is down). Presence arrives by push, so no periodic peeks.
   setInterval(() => { if (getCreds() && document.visibilityState === 'visible') { const live = S.ws && S.ws.readyState === 1; if (!live || Date.now() - lastPull > 300000) pullInbox(); } }, 30000);
 
+  // every password box gets a show/hide eye
+  const eyeify = () => document.querySelectorAll('input[type=password]:not([data-eye])').forEach((inp) => {
+    inp.dataset.eye = '1';
+    const wrap = h('div', { class: 'pw-wrap' });
+    inp.replaceWith(wrap);
+    const b = h('button', { type: 'button', class: 'pw-eye', tabindex: '-1', 'aria-label': 'Show password', html: ic.eye, onpointerdown: (e) => e.preventDefault(), onclick: () => { const show = inp.type === 'password'; inp.type = show ? 'text' : 'password'; b.innerHTML = show ? ic.eyeOff : ic.eye; b.setAttribute('aria-label', show ? 'Hide password' : 'Show password'); } });
+    wrap.append(inp, b);
+  });
+  new MutationObserver(eyeify).observe(document.body, { childList: true, subtree: true });
   if (isMobile && !standalone) return showInstallGate();
+  resume();
+}
+async function resume() {
   const session = await db.kvGet('session');
-  if (session) { setCreds(session); startApp(); } else showLogin();
+  if (session) { setCreds(session); startApp(); }
+  else if ((await db.kvGet('mxOnly')) && (await mx.init())) startMatrixOnly();
+  else showLogin();
 }
 
 function showInstallGate() {
@@ -102,7 +118,7 @@ function showInstallGate() {
     isAndroid && h('button', { class: 'btn', style: { width: '100%', marginTop: '18px' }, onclick: async () => {
       if (deferredInstall) { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; } else toast('Use the browser menu → Install app');
     } }, 'Install'),
-    h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); db.kvGet('session').then((s) => { if (s) { setCreds(s); startApp(); } else showLogin(); }); } }, 'Continue in browser'));
+    h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); resume(); } }, 'Continue in browser'));
   root.replaceChildren(h('div', { class: 'center-screen' }, card));
 }
 
@@ -128,10 +144,11 @@ function showLogin(msg = '', setupMode = false) {
     },
   }, h('div', { class: 'field' }, user), h('div', { class: 'field' }, pass), setupMode && h('div', { class: 'field' }, setup), err, btn);
   const alt = h('div', { class: 'alt' });
-  if (!setupMode) apiConfig().then((cfg) => {
-    if (!cfg.google && !cfg.guest) return;
+  if (!setupMode) {
+    // Matrix login works without any Intersect server: your own homeserver does all the work (like Element).
     alt.append(h('div', { class: 'or' }, 'or'));
-    if (cfg.guest) alt.append(h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginBottom: '10px' }, onclick: () => openGuestSheet(err) }, 'Log in as guest'));
+    alt.append(h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginBottom: '10px' }, onclick: () => openMatrixLogin(null, { standalone: true }) }, 'Log via Matrix'));
+    apiConfig().then((cfg) => {
     if (cfg.google) {
       // Same look as the guest button. Google's own (invisible) button sits on top so the click is a genuine Google sign-in.
       const box = h('div', { class: 'gover' });
@@ -140,7 +157,8 @@ function showLogin(msg = '', setupMode = false) {
       const w = Math.max(200, Math.min(400, Math.round(wrap.getBoundingClientRect().width) || 280));
       mountGoogle(box, cfg.google, err, w).catch(() => { wrap.remove(); });
     }
-  });
+    });
+  }
   const card = h('div', { class: 'card glass' },
     h('button', { class: 'icon-btn vk-toggle', type: 'button', 'aria-label': 'Private keyboard', title: 'Private on-screen keyboard', html: ic.keyboard, style: { opacity: S.settings.vkb ? 1 : 0.55, background: S.settings.vkb ? 'rgba(var(--accent-rgb),.35)' : '' },
       onclick: async () => { S.settings.vkb = !S.settings.vkb; S.settings.vkbSet = true; await saveSettings(); showLogin(err.textContent, setupMode); } }),
@@ -209,24 +227,6 @@ function askChatPassword(u) {
   });
 }
 
-function openGuestSheet(errEl) {
-  const nick = h('input', { class: 'input', placeholder: 'Your nickname', maxlength: 24, autocomplete: 'off' });
-  db.kvGet('nick').then((n) => { if (n && !nick.value) nick.value = n; });
-  const err = h('div', { class: 'err' }, '');
-  const btn = h('button', { class: 'btn', style: { width: '100%' }, type: 'submit' }, 'Join the guest room');
-  const sh = openSheet('Guest', h('form', {
-    onsubmit: async (e) => {
-      e.preventDefault(); err.textContent = '';
-      const n = nick.value.trim().slice(0, 24);
-      if (n.length < 2) return (err.textContent = 'Pick a nickname (2+ characters).');
-      btn.disabled = true; btn.textContent = 'Joining…';
-      try { await db.kvSet('nick', n); S.nick = n; await doLogin(GUEST_USER, GUEST_PW); sh.close(); }
-      catch (ex) { err.textContent = ex.status === 404 ? 'The guest room is not open right now.' : 'Could not join. Connection?'; btn.disabled = false; btn.textContent = 'Join the guest room'; }
-    },
-  }, h('p', { class: 'muted' }, 'Guests all talk in one shared room with the owner. Everyone in the room can read it, and the room password is public, so treat it like a public chat.'),
-    h('div', { class: 'field' }, nick), err, btn), { center: true });
-  nick.focus();
-}
 
 async function doLogin(username, password, setupKey) {
   const u = normUser(username);
@@ -245,6 +245,8 @@ async function doLogin(username, password, setupKey) {
 }
 
 async function logout(reason = '') {
+  const wasMx = !!(S.me && S.me.matrixOnly);
+  if (wasMx) { try { await mx.logout(); } catch {} await db.kvDel('mxOnly'); await db.kvDel('mxrooms'); await db.kvDel('mxinvites'); mxRooms = {}; mxInvites = {}; await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('cacheOwner'); }
   if (S.me && S.me.isAdmin && getCreds()) await api.deleteDevice().catch(() => {}); // stop holding messages for this device
   try { const reg = await navigator.serviceWorker.getRegistration(); const sub = reg && (await reg.pushManager.getSubscription()); if (sub && getCreds()) { await api.unsubscribe(sub.endpoint).catch(() => {}); await sub.unsubscribe(); } } catch {}
   if (S.ws) { const w = S.ws; S.ws = null; w.onclose = null; w.close(); }
@@ -292,6 +294,18 @@ function handleApiError(e) {
 }
 
 // ======================================================= app shell
+// Matrix-only mode: no Intersect account at all. Everything runs between this browser and the user's own Matrix homeserver.
+async function startMatrixOnly() {
+  const acc = mx.account(); if (!acc) return showLogin();
+  const owner = await db.kvGet('cacheOwner');
+  if (owner && owner !== 'mx:' + acc.userId) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); await db.kvDel('mxrooms'); await db.kvDel('mxinvites'); }
+  await db.kvSet('cacheOwner', 'mx:' + acc.userId); await db.kvSet('mxOnly', true);
+  S.me = { username: 'matrix', displayName: acc.userId, isAdmin: false, matrixOnly: true }; S.peer = null;
+  S.unread = (await db.kvGet('unread')) || {}; S.nick = '';
+  buildShell(); await mxStart(); renderSidebar(); flushOutbox();
+  applyRetention(); setInterval(applyRetention, 3600000);
+  checkShare();
+}
 async function startApp(info) {
   if (!info) {
     try { info = await api.me(); await db.kvSet('profile', info); }
@@ -386,7 +400,7 @@ function sideItems() {
   if (S.me.isAdmin) return [...S.users, ...rooms0];
   const owner = { username: S.me.username, displayName: (S.peer && S.peer.displayName) || 'Owner', avatar: S.peer && S.peer.avatar };
   const rooms = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat' }));
-  return S.settings.hideOwner ? rooms : [owner, ...rooms];
+  return S.settings.hideOwner || S.me.matrixOnly ? rooms : [owner, ...rooms];
 }
 function renderSidebar() { clearTimeout(sideTimer); sideTimer = setTimeout(doRenderSidebar, 40); }
 async function doRenderSidebar() {
@@ -461,7 +475,7 @@ function renderHead(conv) {
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', html: ic.back, onclick: () => history.back() }),
     h('div', { onclick: () => viewAvatar(p), style: { cursor: 'zoom-in' }, 'aria-label': 'View profile picture' }, avatarEl(p, 40)),
     h('div', { class: 'who', style: S.me.isAdmin ? { cursor: 'pointer' } : {}, onclick: S.me.isAdmin && !isRoom(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title' }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? mxStatus(conv) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? h('span', { class: 'online' }, 'online') : 'offline')),
-    rtc.supported && !isRoom(conv) && !isMx(conv) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
+    rtc.supported && !isRoom(conv) && !(isMx(conv) && (mxRooms[mxRoomOf(conv)] || {}).group) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
     h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: (e) => chatMenu(e, conv) })].filter(Boolean));
 }
 
@@ -1237,7 +1251,7 @@ const acquire = () => (slots > 0 ? (slots--, Promise.resolve()) : new Promise((r
 const release = () => { const w = waiters.shift(); if (w) w(); else slots++; };
 
 async function transmit(rec) {
-  if (inflight.has(rec.id) || !getCreds()) return;
+  if (inflight.has(rec.id) || (!getCreds() && !isMx(rec.conv))) return;
   inflight.add(rec.id);
   let held = false;
   if (isMx(rec.conv)) {
@@ -1297,10 +1311,10 @@ async function sendCtrl(conv, payload) {
 }
 
 async function flushOutbox() {
-  if (!S.me || !getCreds()) return;
-  const q = (await db.kvGet('ctrlq')) || [];
+  if (!S.me || (!getCreds() && !S.me.matrixOnly)) return;
+  const q = getCreds() ? (await db.kvGet('ctrlq')) || [] : [];
   if (q.length) { await db.kvSet('ctrlq', []); for (const c of q) { try { await api.send(c); } catch (e) { if (e.status === 0) { const k = (await db.kvGet('ctrlq')) || []; k.push(c); await db.kvSet('ctrlq', k); } } } }
-  const convs = [...(S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username]), ...Object.keys(mxRooms).map((id) => MX + id)];
+  const convs = [...(S.me.matrixOnly ? [] : S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username]), ...Object.keys(mxRooms).map((id) => MX + id)];
   for (const c of convs) for (const r of await db.msgsByConv(c, 40)) if (r.mine && r.status === 'sending') transmit(r);
 }
 
@@ -1402,18 +1416,34 @@ async function processIncoming(m) {
   await db.msgPut(rec);
   const open = V.conv === m.conv, seen = open && document.visibilityState === 'visible';
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen ? 'in' : null }); V.stick(); }
-  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); }
+  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing(); }
   renderSidebar();
   return true;
 }
 
 // ======================================================= calls + direct transfer
+// Incoming-message sound (the OS plays its own for push notifications; this covers the open app, e.g. on a PC)
+let sndCtx = null, lastPing = 0;
+const unlockSound = () => { try { sndCtx = sndCtx || new (window.AudioContext || window.webkitAudioContext)(); if (sndCtx.state === 'suspended') sndCtx.resume(); } catch {} };
+['pointerdown', 'keydown'].forEach((ev) => window.addEventListener(ev, unlockSound, { passive: true }));
+function playPing() {
+  if (S.settings.sound === false || Date.now() - lastPing < 800) return;
+  lastPing = Date.now();
+  try {
+    unlockSound(); if (!sndCtx || sndCtx.state !== 'running') return;
+    const t = sndCtx.currentTime, g = sndCtx.createGain(); g.connect(sndCtx.destination);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.18, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+    [880, 1320].forEach((f, i) => { const o = sndCtx.createOscillator(); o.type = 'sine'; o.frequency.value = f; o.connect(g); o.start(t + i * 0.12); o.stop(t + 0.45); });
+  } catch {}
+}
 const rtc = createRtc({
-  send: (o) => { const ws = S.ws; if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return true; } return false; },
-  keys: (conv) => keysFor(conv),
+  send: (o) => { if (isMx(o.to)) return mxSig(o); const ws = S.ws; if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return true; } return false; },
+  keys: async (conv) => { const k = await keysFor(conv); return isMx(conv) ? [...k, await mxCallKey(conv)] : k; },
+  alwaysOnline: (conv) => isMx(conv),
   micGain: () => S.settings.micBoost || 1,
   micPitch: () => Number(S.settings.micPitch) || 0,
-  ice: () => api.rtcIce(),
+  setMic: async ({ gain, pitch }) => { S.settings.micBoost = gain; S.settings.micPitch = pitch; await db.kvSet('settings', S.settings); },
+  ice: () => (getCreds() ? api.rtcIce() : api.rtcIcePublic()), // the Intersect server this page is served from provides the TURN relay
   name: (conv) => { try { return profileOf(conv).displayName || conv; } catch { return conv; } },
   onFile: (f) => p2pFile(f),
   autoAccept: () => S.settings.p2pAuto !== false,
@@ -1426,7 +1456,7 @@ async function p2pFile({ conv, id, name, mime, size, blob, mine }) {
   await db.msgPut(rec);
   const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
   if (open) { V.pinned = true; addRow(rec, { animate: seen ? (mine ? 'out' : 'in') : null }); V.stick(); }
-  if (!mine && !seen) { S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); }
+  if (!mine && !seen) { S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); playPing(); }
   renderSidebar();
 }
 function pickDirect() {
@@ -1579,10 +1609,10 @@ function openSettings() {
     } }, avatarEl(S.me, 72));
     body.replaceChildren(...[
       h('div', { class: 'sec' }, 'Profile'),
-      isRoom(S.me.username) ? h('div', {},
+      S.me.matrixOnly ? h('div', { class: 'list-row' }, h('div', {}, h('div', { class: 'muted' }, 'Matrix account'), h('div', { class: 'uname' }, S.me.displayName))) : isRoom(S.me.username) ? h('div', {},
         h('div', { class: 'muted' }, 'Shown next to your messages in the guest room'),
         h('div', { class: 'row-flex', style: { marginTop: '8px' } }, nickIn, h('button', { class: 'btn ghost', onclick: async () => { const n = nickIn.value.trim().slice(0, 24); if (n.length < 2) return toast('Nickname is too short'); S.nick = n; await db.kvSet('nick', n); toast('Saved'); } }, 'Save'))) : null,
-      ...(isRoom(S.me.username) ? [] : [
+      ...(isRoom(S.me.username) || S.me.matrixOnly ? [] : [
       h('div', { class: 'row-flex' }, av, h('div', { style: { flex: 1 } }, nameIn, h('div', { class: 'muted', style: { marginTop: '6px' } }, 'Tap the photo to change it. Name and photo are visible to the other side.'))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { class: 'muted' }, 'Username (used to log in)'), h('div', { class: 'uname' }, S.me.username)),
         h('button', { class: 'btn ghost', onclick: () => navigator.clipboard.writeText(S.me.username).then(() => toast('Copied')).catch(() => {}) }, 'Copy')),
@@ -1608,8 +1638,10 @@ function openSettings() {
       s.bg === 'solid' && h('div', { class: 'row-flex', style: { marginTop: '10px' } }, h('span', { class: 'muted' }, 'Background color'), h('input', { class: 'sw-color', type: 'color', value: s.bgColor, oninput: (e) => { s.bgColor = e.target.value; applySettings(); }, onchange: saveSettings })),
 
       h('div', { class: 'sec' }, 'Notifications'),
+      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Message sound'), h('div', { class: 'muted' }, 'Short sound for new messages while the app is open.')),
+        h('button', { class: 'switch' + (s.sound !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.sound !== false), onclick: async () => { s.sound = s.sound === false; await saveSettings(); if (s.sound !== false) playPing(); render(); } }, h('i', {}))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Push notifications'), h('div', { class: 'muted' }, ('Notification' in window ? Notification.permission : 'unsupported'))), h('button', { class: 'btn ghost', onclick: async () => { await enablePush(); render(); } }, 'Enable')),
-      h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, S.me.isAdmin ? 'Mute everything' : 'Mute'), h('button', { class: 'btn ghost', onclick: () => { if (S.me.isAdmin) openMuteAll(); else openMuteSheet(S.me.username); } }, 'Options')),
+      !S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, S.me.isAdmin ? 'Mute everything' : 'Mute'), h('button', { class: 'btn ghost', onclick: () => { if (S.me.isAdmin) openMuteAll(); else openMuteSheet(S.me.username); } }, 'Options')),
 
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Test notification'), h('div', { class: 'muted' }, 'Delayed test: tap, then close the app completely.')),
         h('div', { class: 'row-flex' }, h('button', { class: 'btn ghost', onclick: () => runPushTest(0) }, 'Now'), h('button', { class: 'btn ghost', onclick: () => runPushTest(15) }, 'In 15 s'))),
@@ -1643,13 +1675,10 @@ function openSettings() {
       mxEnabled() && h('div', { class: 'sec' }, 'Matrix'),
       mxEnabled() && (mx.account()
         ? h('div', {}, h('p', { class: 'muted' }, `Signed in as ${mx.account().userId}. Chats with other people use the Matrix network, not this app's server.`),
-            h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: async () => { if (!confirm('Log out of Matrix on this device? Chats stay stored here.')) return; await mx.logout(); mxState = 'off'; render(); } }, 'Log out of Matrix'))
+            !S.me.matrixOnly && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: async () => { if (!confirm('Log out of Matrix on this device? Chats stay stored here.')) return; await mx.logout(); mxState = 'off'; render(); } }, 'Log out of Matrix'))
         : h('div', {}, h('p', { class: 'muted' }, 'Chat with people other than the owner through Matrix. Your messages go straight to your Matrix homeserver, not through this app\'s server.'),
             h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => { sh.close(); openMatrixLogin(); } }, 'Log in to Matrix'))),
 
-      S.me.isAdmin && h('div', { class: 'sec' }, 'Guest room'),
-      S.me.isAdmin && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Allow guests'), h('div', { class: 'muted' }, 'Adds a "Log in as guest" room. All guests share one chat in your list. The room password is public.')),
-        h('button', { class: 'switch' + (S.users.some((u) => u.username === GUEST_USER) ? ' on' : ''), role: 'switch', onclick: async () => { const on = !S.users.some((u) => u.username === GUEST_USER); try { await setGuestRoom(on); toast(on ? 'Guest room is open' : 'Guest room closed'); } catch { toast('Could not change that'); } render(); } }, h('i', {}))),
 
       S.me.isAdmin && h('div', { class: 'sec' }, 'Backup & other devices'),
       S.me.isAdmin && h('p', { class: 'muted' }, 'To use another device (e.g. your PC), log in with your admin account there, then import this backup or add users one by one.'),
@@ -1662,7 +1691,7 @@ function openSettings() {
 
       h('div', { class: 'sec' }, 'Account'),
       S.me.google && h('p', { class: 'muted' }, 'Signed in with Google.' + (S.me.pwSet ? '' : ' Chat encryption uses your username until you set a chat password.')),
-      !S.me.isAdmin && !isRoom(S.me.username) && h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: openChangePassword }, S.me.google && !S.me.pwSet ? 'Set chat password' : 'Change password'),
+      !S.me.isAdmin && !isRoom(S.me.username) && !S.me.matrixOnly && h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: openChangePassword }, S.me.google && !S.me.pwSet ? 'Set chat password' : 'Change password'),
       h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); logout(); } }, 'Log out')].filter(Boolean));
   };
   render();
@@ -1682,14 +1711,6 @@ async function ensureGuestKey() {
     noKeyConvs.delete(u.username); changed = true;
   }
   if (changed) renderSidebar();
-}
-async function setGuestRoom(on) {
-  if (on) {
-    const { key, authToken } = await deriveKeys(GUEST_USER, GUEST_PW, { extractable: true });
-    await api.createUser({ username: GUEST_USER, authToken, displayName: 'Guest room' });
-    await db.keySet(GUEST_USER, key);
-  } else await api.deleteUser(GUEST_USER);
-  await refreshUsers();
 }
 
 // ======================================================= admin: existing users, backup, password change
@@ -1945,6 +1966,10 @@ async function mxIncoming(roomId, ev, initial) {
   }
   if (ev.type !== 'm.room.message' && ev.type !== 'org.intersect.ctrl') return;
   const mine = ev.sender === me;
+  if (ev.type === 'org.intersect.ctrl' && Array.isArray(c['org.intersect.sig'])) {
+    if (!mine && Date.now() - (ev.origin_server_ts || 0) < 90000) for (const it of c['org.intersect.sig'].slice(0, 40)) { try { rtc.onSignal({ conv, sid: String(it.sid), d: it.d }); } catch {} }
+    return;
+  }
   const id = cleanId(c['org.intersect.id']) || 'e' + String(ev.event_id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 46);
   const key = await mxKey(roomId);
   let p = null, locked = null;
@@ -1994,7 +2019,7 @@ async function mxIncoming(roomId, ev, initial) {
   const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen && !initial ? 'in' : null }); V.stick(); }
   if (!seen && !mine && !initial) {
-    S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge();
+    S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing();
     if (document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
   }
 }
@@ -2036,6 +2061,17 @@ async function mxTransmit(rec) {
   rec.status = 'sent'; rec.progress = 1; rec.phase = '';
   await db.msgPut(rec); updateRow(rec); updateSendBar();
 }
+// ---- calls over Matrix: the WebRTC offer/answer/ICE messages travel as small encrypted custom events in the room
+const callKeys = new Map();
+async function mxCallKey(conv) { if (!callKeys.has(conv)) callKeys.set(conv, (await deriveKeys(conv, 'intersect-matrix-call')).key); return callKeys.get(conv); }
+const sigQ = new Map();
+function mxSig(o) {
+  const roomId = mxRoomOf(o.to);
+  let q = sigQ.get(roomId); if (!q) { q = { items: [], t: 0 }; sigQ.set(roomId, q); }
+  q.items.push({ sid: o.sid, d: o.d });
+  if (!q.t) q.t = setTimeout(async () => { const items = q.items.splice(0); q.t = 0; try { await mx.send(roomId, 'org.intersect.ctrl', { 'org.intersect.sig': items }, newId()); } catch {} }, 120); // batch ICE candidates
+  return true;
+}
 async function mxCtrl(conv, payload) {
   const roomId = mxRoomOf(conv), key = await mxKey(roomId), id = newId();
   const p = { t: 'ctrl', ts: Date.now(), ...payload };
@@ -2067,16 +2103,16 @@ async function mxCreate(userId, pw) {
   mxName(userId).then((n) => { if (mxRooms[roomId] && n !== userId) { mxRooms[roomId].name = n; mxSave(); renderSidebar(); if (S.conv === MX + roomId) renderHead(S.conv); } });
   return MX + roomId;
 }
-function openMatrixLogin(then) {
-  const hs = h('input', { class: 'input', placeholder: 'Homeserver, e.g. matrix.org (optional if you type @you:server)', autocomplete: 'off' });
+function openMatrixLogin(then, { standalone = false } = {}) {
+  const hs = h('input', { class: 'input', placeholder: 'Homeserver (default: matrix.org)', autocomplete: 'off' });
   const un = h('input', { class: 'input', placeholder: 'Matrix ID, e.g. @you:matrix.org', autocomplete: 'off' });
   const pw = h('input', { class: 'input', type: 'password', placeholder: 'Matrix account password' });
   const err = h('div', { class: 'err' });
   const btn = h('button', { class: 'btn', type: 'submit' }, 'Log in');
   const sh = openSheet('Log in to Matrix', h('form', { onsubmit: async (e) => {
     e.preventDefault(); err.textContent = ''; btn.disabled = true; btn.textContent = 'Logging in…';
-    try { await mx.login(un.value, pw.value, hs.value); sh.close(); await mxStart(); toast('Matrix connected'); renderSidebar(); then && then(); }
-    catch (ex) { err.textContent = ex.status === 403 ? 'Wrong Matrix ID or password.' : ex.status === 0 ? 'Could not reach the homeserver.' : (ex.message || 'Login failed'); btn.disabled = false; btn.textContent = 'Log in'; }
+    try { await mx.login(un.value, pw.value, hs.value); sh.close(); if (standalone) return startMatrixOnly(); await mxStart(); toast('Matrix connected'); renderSidebar(); then && then(); }
+    catch (ex) { err.textContent = ex.status === 403 ? 'Wrong Matrix ID or password.' : ex.status === 0 ? 'Could not reach the homeserver' + (ex.hs ? ' (' + ex.hs + ')' : '') + '.' : (ex.message || 'Login failed') + (ex.hs ? ' (' + ex.hs + ')' : ''); btn.disabled = false; btn.textContent = 'Log in'; }
   } },
     h('p', { class: 'muted' }, 'Your messages with other people go straight to your Matrix homeserver, not through this app’s server. Your Matrix password is sent only to your homeserver and is not stored here.'),
     hs, un, pw, err, btn), { center: true });
