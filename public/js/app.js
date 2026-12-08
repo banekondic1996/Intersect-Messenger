@@ -493,16 +493,19 @@ document.addEventListener('focusin', (e) => {
   if (!e.target || !/^(INPUT|TEXTAREA)$/.test(e.target.tagName) || (appEl && appEl.classList.contains('in-chat'))) return;
   if (!(history.state && history.state.kb)) history.pushState({ kb: 1 }, '');
 });
-let ignorePop = false;
+let ignorePop = false, swipeBack = false; // swipeBack: a swipe to the chat list leaves the chat in one go (keyboard included)
 window.addEventListener('popstate', () => {
   if (ignorePop) { ignorePop = false; return; }
   if (!appEl || !appEl.classList.contains('in-chat')) { if (keyboardOpen()) hideKeyboard(); return; }
   // Something was on top (keyboard, emoji window, panel…): close just that and step forward again, so the chat's history entry is
   // restored without creating a new one (browsers may skip entries added without a tap, which made the 2nd back do nothing).
+  if (swipeBack) { swipeBack = false; hideKeyboard(); closeDrawer(); closeChat(); return; }
   if (dismissTop()) { ignorePop = true; history.forward(); setTimeout(() => { ignorePop = false; }, 600); return; }
   closeChat();
 });
+function stopMedia() { try { if (audio) audio.pause(); V.msgsEl && V.msgsEl.querySelectorAll('video, audio').forEach((m) => m.pause()); } catch {} }
 function closeChat() {
+  stopMedia();
   closeSearch(); closeMediaPanel();
   appEl.classList.remove('in-chat'); S.conv = null; V.conv = null;
   renderSidebar();
@@ -511,6 +514,7 @@ function closeChat() {
 }
 
 async function renderChat() {
+  stopMedia();
   const m = V.msgsEl;
   m.replaceChildren(h('div', { class: 'spacer' }));
   V.lastRec = null; V.count = 120; V.recs.clear();
@@ -955,7 +959,7 @@ function renderPinBar() {
     if (row) { row.scrollIntoView({ block: 'center', behavior: 'smooth' }); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1200); }
     pinIdx = (pinIdx + 1) % pins.length; setTimeout(renderPinBar, 300);
   };
-  bar.replaceChildren(h('span', { html: ic.pushpin }), h('span', { class: 'ptxt' }, snipOf(r) || 'Message'), pins.length > 1 && h('span', { class: 'pcnt' }, `${pinIdx + 1}/${pins.length}`));
+  bar.replaceChildren(h('span', { html: ic.pushpin }), h('span', { class: 'ptxt' }, snipOf(r) || 'Message'), ...(pins.length > 1 ? [h('span', { class: 'pcnt' }, `${pinIdx + 1}/${pins.length}`)] : []));
 }
 function openForward(rec) {
   const items = sideItems().filter((u) => !isRoom(u.username));
@@ -2287,6 +2291,7 @@ function wireSwipe(chat) {
         chat.style.transition = 'transform .22s ease-out'; sideEl.style.transition = 'opacity .22s'; void chat.offsetWidth;
         chat.style.transform = 'translateX(100%)'; sideEl.style.opacity = '1'; sideEl.style.pointerEvents = 'auto';
         chat.style.pointerEvents = 'none';
+        swipeBack = true; setTimeout(() => { swipeBack = false; }, 800);
         history.back();
         setTimeout(() => { chat.style.transition = chat.style.transform = chat.style.pointerEvents = ''; sideEl.style.transition = sideEl.style.opacity = sideEl.style.visibility = sideEl.style.pointerEvents = ''; }, 460);
       } else {
@@ -2331,14 +2336,22 @@ async function removeOwnerChat() {
 function openAddChat() {
   const go = (fn) => () => { sh.close(); fn(); };
   const sh = openSheet('Add chat', h('div', { class: 'add-list' },
-    h('button', { class: 'btn', style: { width: '100%' }, onclick: go(openMatrixNew) }, 'Matrix user'),
-    h('button', { class: 'btn', style: { width: '100%' }, onclick: go(() => openServerSheet()) }, 'Intersect user'),
+    h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(openMatrixNew) }, 'Matrix user'),
+    h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openServerSheet()) }, 'Intersect user'),
     S.me.isAdmin && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openUserSheet()) }, 'Create user'),
     S.me.isAdmin && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openExistingSheet()) }, 'Add existing user to this device')), { center: true });
 }
 const normServer = (v) => { v = String(v || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase(); const i = v.lastIndexOf(':'); return i > 0 && !/^\d+$/.test(v.slice(i + 1)) ? v.slice(i + 1) : v; }; // "user:server" or just "server"
 // Connect to an Intersect server by address. Same server as this page: just show its chat again. Another server: the app lives
 // on that server's address, so we verify it and open it there (you log in with your account on that server).
+// "name:server" that points at the server we are on: no switching, just add / open that person here.
+async function addOnThisServer(name) {
+  name = String(name || '').toLowerCase();
+  if (name && name === S.me.username) return toast('That is you');
+  if (S.me.isAdmin) { if (name && S.users.some((u) => u.username === name)) { toast('Already in your list'); return openConv(name); } return openExistingSheet(name || undefined); }
+  S.settings.hideOwner = false; await saveSettings(); renderSidebar(); toast('Chat added'); openConv(S.me.username);
+}
+const sameServer = (v) => { const t = String(v || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase(); const i = t.lastIndexOf(':'); const host = i > 0 && !/^\d+$/.test(t.slice(i + 1)) ? t.slice(i + 1) : t; return host === location.host.toLowerCase() ? { name: i > 0 && host !== t ? t.slice(0, i) : '' } : null; };
 function openServerSheet(prefill) {
   const addr = h('input', { class: 'input', placeholder: 'username:server, e.g. anna:chat.example.workers.dev', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', value: typeof prefill === 'string' ? prefill : '' });
   const err = h('div', { class: 'err' });
@@ -2347,6 +2360,8 @@ function openServerSheet(prefill) {
     e.preventDefault(); err.textContent = '';
     const host = normServer(addr.value);
     if (!host) return (err.textContent = 'Enter the server address.');
+    const same = sameServer(addr.value);
+    if (same) { sh.close(); return addOnThisServer(same.name); }
     btn.disabled = true; btn.textContent = 'Checking…';
     try {
       if (host === location.host.toLowerCase()) {
@@ -2401,7 +2416,7 @@ function handleScanned(text) {
   const t = String(text || '').trim();
   if (!t) return false;
   if (/^@[^:\s]+:[^\s]+$/.test(t)) { if (!mxEnabled()) return false; openMatrixNew(t); return true; }
-  if (/^[^\s:@]+:[^\s:@/]+\.[^\s]+$|^[^\s:@/]+\.[^\s]+$/.test(t.replace(/^https?:\/\//i, ''))) { openServerSheet(t); return true; }
+  if (/^[^\s:@]+:[^\s:@/]+\.[^\s]+$|^[^\s:@/]+\.[^\s]+$/.test(t.replace(/^https?:\/\//i, ''))) { const same = sameServer(t); if (same) addOnThisServer(same.name); else openServerSheet(t); return true; }
   return false;
 }
 function openScanQr() {
