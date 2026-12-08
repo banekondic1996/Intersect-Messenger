@@ -464,6 +464,7 @@ function muteText(conv) {
 }
 const mxStatus = (conv) => ((mxState === 'offline' ? 'Matrix offline · ' : 'Matrix · ') + (keyCache.has(conv) ? '🔒 password-encrypted' : 'no chat password'));
 const keyCache = new Set();
+const mxIdOf = (conv) => { const r = mxRooms[mxRoomOf(conv)] || {}; return r.peer || r.alias || mxRoomOf(conv); };
 let showUn = false; // admin: tap the name in the chat header to reveal the @username
 function renderHead(conv) {
   if (!conv) { headEl.style.display = 'none'; return; }
@@ -474,7 +475,7 @@ function renderHead(conv) {
   headEl.replaceChildren(...[
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', html: ic.back, onclick: () => history.back() }),
     h('div', { onclick: () => viewAvatar(p), style: { cursor: 'zoom-in' }, 'aria-label': 'View profile picture' }, avatarEl(p, 40)),
-    h('div', { class: 'who', style: S.me.isAdmin ? { cursor: 'pointer' } : {}, onclick: S.me.isAdmin && !isRoom(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title' }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? mxStatus(conv) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? h('span', { class: 'online' }, 'online') : 'offline')),
+    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title' }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (showUn ? mxIdOf(conv) : mxStatus(conv)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? h('span', { class: 'online' }, 'online') : 'offline')),
     rtc.supported && !isRoom(conv) && !(isMx(conv) && (mxRooms[mxRoomOf(conv)] || {}).group) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
     h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: (e) => chatMenu(e, conv) })].filter(Boolean));
 }
@@ -528,7 +529,7 @@ function closeChat() {
 }
 
 async function renderChat() {
-  stopMedia();
+  stopMedia(); syncPollItem();
   const m = V.msgsEl;
   m.replaceChildren(h('div', { class: 'spacer' }));
   V.lastRec = null; V.count = 120; V.recs.clear();
@@ -805,6 +806,7 @@ function buildRow(rec, gap = false) {
   if (rec.type === 'text') {
     if (EMOJI_ONLY.test(rec.text.trim())) bubble.classList.add('big-emoji');
     bubble.append(h('span', { class: 'txt' }, linkify(rec.text)), foot);
+    if (rec.edited) foot.prepend(h('span', { class: 'edited' }, 'edited '));
   } else if (rec.type === 'gif') {
     bubble.classList.add(rec.kind === 'sticker' ? 'sticker' : 'media');
     if (isKlipyUrl(rec.url)) bubble.append(h('img', { src: rec.url, alt: rec.title || rec.kind, class: rec.kind === 'sticker' ? '' : 'gifimg', width: rec.w || undefined, height: rec.h || undefined, onload: () => V.stick() }));
@@ -823,6 +825,17 @@ function buildRow(rec, gap = false) {
         h('div', { class: 'ficon', html: ic.file }), h('div', {}, h('div', { class: 'fname' }, rec.name || 'File'), h('div', { class: 'fsize' }, fmtSize(rec.size || 0)))), foot);
     }
     if (rec.mine && rec.status === 'sending' && rec.kind !== 'image' && rec.kind !== 'video') bubble.append(h('div', { class: 'prog' }, h('i', { style: { width: (rec.progress || 0) * 100 + '%' } })));
+  } else if (rec.type === 'poll') {
+    bubble.classList.add('poll');
+    const meId = mx.account() && mx.account().userId, votes = rec.votes || {};
+    const total = Object.values(votes).reduce((n, a) => n + a.length, 0), voters = Object.values(votes).filter((a) => a.length).length;
+    bubble.append(h('div', { class: 'poll-q' }, '📊 ' + rec.q),
+      ...rec.opts.map((o) => {
+        const n = Object.values(votes).filter((a) => a.includes(o.id)).length, sel = (votes[meId] || []).includes(o.id);
+        return h('button', { type: 'button', class: 'poll-opt' + (sel ? ' sel' : ''), onclick: (e) => { e.stopPropagation(); castVote(rec, o.id); } },
+          h('i', { style: { width: (total ? Math.round((n / total) * 100) : 0) + '%' } }), h('span', { class: 'po-t' }, o.text), h('span', { class: 'po-n' }, String(n)));
+      }),
+      h('div', { class: 'poll-meta' }, `${voters} vote${voters === 1 ? '' : 's'}${rec.multi ? ' · multiple answers' : ' · one answer'}`), foot);
   } else if (rec.type === 'locked') bubble.append(h('span', { class: 'txt' }, '🔒 Encrypted message — set the chat password (⋮ menu) to read it'), foot);
   else bubble.append(h('span', { class: 'txt' }, '🔒 Message could not be decrypted'), foot);
   return rowFor(bubble, rec, gap);
@@ -934,6 +947,7 @@ function showMsgMenu(rec, el) {
   const rx = h('div', { class: 'ctx-rx rx glass' }, quickRx().map((e, i) => { const b = h('button', { class: (rec.liked_by || {})[myRole] === e ? 'sel' : '', onclick: () => { if (b._lp) return; close(); setReaction(rec, e); } }, e); longPress(b, () => pickEmoji(async (n) => { const q = quickRx().slice(); q[i] = n; S.settings.qr = q; await saveSettings(); b.textContent = n; })); return b; }));
   const acts = h('div', { class: 'acts glass' },
     rec.type !== 'locked' && h('button', { onclick: () => { close(); startReply(rec); } }, h('span', { html: ic.reply }), 'Reply'),
+    rec.mine && rec.type === 'text' && rec.status !== 'sending' && h('button', { onclick: () => { close(); startEdit(rec); } }, h('span', { html: ic.edit || ic.reply }), 'Edit'),
     rec.type === 'text' && h('button', { onclick: () => { close(); navigator.clipboard && navigator.clipboard.writeText(rec.text).then(() => toast('Copied')); } }, h('span', { html: ic.copy }), 'Copy'),
     rec.type !== 'locked' && h('button', { onclick: () => { close(); openForward(rec); } }, h('span', { html: ic.forward }), 'Forward'),
     h('button', { onclick: () => { close(); setPin(rec); } }, h('span', { html: ic.pushpin }), rec.pinned ? 'Unpin' : 'Pin'),
@@ -944,7 +958,7 @@ function showMsgMenu(rec, el) {
   let left = rec.mine ? r.right - w : r.left;
   left = Math.max(10, Math.min(left, innerWidth - w - 10));
   let top = Math.max(56, r.top - 60);
-  const total = 60 + (rec.type === 'text' ? 6 : 5) * 46 + 20;
+  const total = 60 + (rec.type === 'text' ? 7 : 5) * 46 + 20;
   if (top + total > innerHeight - 10) top = Math.max(10, innerHeight - total - 10);
   ctx.style.left = left + 'px'; ctx.style.top = top + 'px';
   wrap.addEventListener('selectstart', (e) => e.preventDefault());
@@ -1015,7 +1029,8 @@ async function deleteMsg(rec, everyone) {
 }
 
 // ======================================================= composer
-let taiItem, p2pItem;
+let taiItem, p2pItem, pollItem;
+const syncPollItem = () => { if (pollItem) pollItem.style.display = V.conv && isMx(V.conv) ? '' : 'none'; };
 const syncP2pItem = () => { if (p2pItem) p2pItem.style.display = S.settings.p2pAuto === false ? '' : 'none'; };
 function buildComposer() {
   const wrap = h('div', { class: 'composer-wrap' });
@@ -1025,6 +1040,7 @@ function buildComposer() {
     isTouch && menuItem(ic.image, 'Take picture', () => pickFile('image/*', 'environment')),
     menuItem(ic.image, 'Photo or video', () => pickFile('image/*,video/*')),
     menuItem(ic.file, 'File', () => pickFile('')),
+    (pollItem = menuItem(ic.poll || ic.file, 'Poll', openPollSheet)),
     menuItem(ic.pin, 'Location', shareLocation),
     rtc.supported && (p2pItem = menuItem(ic.p2p, 'Send directly (P2P)', pickDirect)),
     menuItem(ic.gif, 'GIF', () => openDrawer('gifs')),
@@ -1131,6 +1147,7 @@ async function sendText() {
   if (!text || !V.conv) return;
   if (!(await ensureKey())) return;
   const conv = V.conv;
+  if (V.edit) return doEdit(text);
   inputEl.value = ''; autoGrow(); syncSend();
   if (textAsImage) {
     // "Text as image": the words never travel as text. They are drawn to a bitmap (WebP if possible), then encrypted like any photo.
@@ -1386,6 +1403,7 @@ async function processIncoming(m) {
     if (r && r.conv === m.conv) {
       if (p.op === 'react') { r.liked_by = r.liked_by || {}; if (p.emoji) r.liked_by[peerRole] = String(p.emoji).slice(0, 8); else delete r.liked_by[peerRole]; await db.msgPut(r); if (V.conv === m.conv) updateRow(r); }
       else if (p.op === 'pin') { r.pinned = p.on ? true : undefined; if (!r.pinned) delete r.pinned; await db.msgPut(r); if (V.conv === m.conv) { updateRow(r); renderPinBar(); } }
+      else if (p.op === 'edit' && r.type === 'text' && (echo ? r.mine : !r.mine) && typeof p.text === 'string') { r.text = p.text.slice(0, 8000); r.edited = true; await db.msgPut(r); if (V.conv === m.conv) updateRow(r); }
       else if (p.op === 'del' && (echo ? r.mine : !r.mine)) { await db.msgDelete(p.id); await db.blobDel(p.id); if (V.conv === m.conv) removeRow(p.id); renderSidebar(); }
     } else if (!r && p.op === 'del' && !echo) await tombAdd(m.conv + ':' + String(p.id)); // delete arrived before the message itself
     return true;
@@ -1964,8 +1982,26 @@ async function mxIncoming(roomId, ev, initial) {
     await db.msgPut({ id, conv, mine: ev.sender === me, ts: ev.origin_server_ts || Date.now(), type: 'text', text: '🔒 Matrix end-to-end encrypted message — this app cannot read those. Start a new chat from here instead.', liked_by: {} });
     return;
   }
-  if (ev.type !== 'm.room.message' && ev.type !== 'org.intersect.ctrl') return;
+  const POLL_START = ['org.matrix.msc3381.poll.start', 'm.poll.start'], POLL_RESP = ['org.matrix.msc3381.poll.response', 'm.poll.response'];
+  if (ev.type !== 'm.room.message' && ev.type !== 'org.intersect.ctrl' && !POLL_START.includes(ev.type) && !POLL_RESP.includes(ev.type)) return;
   const mine = ev.sender === me;
+  if (POLL_RESP.includes(ev.type)) {
+    const rr = c['m.relates_to'], ans = c['org.matrix.msc3381.poll.response'] || c['m.poll.response'];
+    if (rr && rr.event_id && ans && Array.isArray(ans.answers)) {
+      const pr = (await db.msgsByConv(conv, 1000)).find((x) => x.eid === rr.event_id && x.type === 'poll');
+      if (pr) { applyVote(pr, ev.sender, ans.answers); await db.msgPut(pr); if (V.conv === conv) updateRow(pr); }
+    }
+    return;
+  }
+  const rel = c['m.relates_to'];
+  if (ev.type === 'm.room.message' && rel && rel.rel_type === 'm.replace' && rel.event_id) { // someone edited a message (any Matrix app)
+    const nc = c['m.new_content'];
+    if (nc && typeof nc.body === 'string') {
+      const r = (await db.msgsByConv(conv, 1000)).find((x) => x.eid === rel.event_id);
+      if (r && r.type === 'text' && r.mine === mine) { r.text = nc.body.slice(0, 8000); r.edited = true; await db.msgPut(r); if (V.conv === conv) updateRow(r); }
+    }
+    return;
+  }
   if (ev.type === 'org.intersect.ctrl' && Array.isArray(c['org.intersect.sig'])) {
     if (!mine && Date.now() - (ev.origin_server_ts || 0) < 90000) for (const it of c['org.intersect.sig'].slice(0, 40)) { try { rtc.onSignal({ conv, sid: String(it.sid), d: it.d }); } catch {} }
     return;
@@ -1981,6 +2017,15 @@ async function mxIncoming(roomId, ev, initial) {
     p = { t: 'media', ts: ev.origin_server_ts, kind: { 'm.image': 'image', 'm.video': 'video', 'm.audio': 'voice', 'm.file': 'file' }[c.msgtype], mime: info.mimetype || '', name: c.filename || c.body || 'file', size: info.size, w: info.w, h: info.h, dur: (info.duration || 0) / 1000, mxc: c.url, enc: false, grp: g.grp, gi: g.gi, gn: g.gn };
     if (p.kind === 'voice' && !c['org.matrix.msc3245.voice']) p.kind = 'file';
   } else if (ev.type === 'm.room.message' && c.msgtype === 'm.location' && /^geo:(-?[\d.]+),(-?[\d.]+)/.test(c.geo_uri || '')) { const g = /^geo:(-?[\d.]+),(-?[\d.]+)/.exec(c.geo_uri); p = { t: 'loc', lat: Number(g[1]), lon: Number(g[2]), ts: ev.origin_server_ts }; }
+  else if (POLL_START.includes(ev.type)) {
+    const pc = c['org.matrix.msc3381.poll.start'] || c['m.poll'] || c['m.poll.start'];
+    const tx = (v) => (typeof v === 'string' ? v : Array.isArray(v) ? String((v[0] && v[0].body) || '') : '');
+    if (pc && pc.question && Array.isArray(pc.answers)) {
+      const q = tx(pc.question['org.matrix.msc1767.text']) || pc.question.body || tx(pc.question['m.text']);
+      const opts = pc.answers.slice(0, 20).map((a) => ({ id: String(a.id || a['m.id'] || '').slice(0, 64), text: String(tx(a['org.matrix.msc1767.text']) || tx(a['m.text']) || a.body || '').slice(0, 200) })).filter((o) => o.id && o.text);
+      if (q && opts.length) p = { t: 'poll', q: String(q).slice(0, 300), opts, multi: Number(pc.max_selections) > 1, ts: ev.origin_server_ts };
+    }
+  }
   else if (ev.type === 'm.room.message' && typeof c.body === 'string') p = { t: 'text', text: c.body.slice(0, 8000), ts: ev.origin_server_ts };
   if (p && p.t === 'ctrl') {
     const r = await db.msgGet(String(p.id));
@@ -1988,6 +2033,8 @@ async function mxIncoming(roomId, ev, initial) {
       const role = mine ? 'u' : 'a';
       if (p.op === 'react') { r.liked_by = r.liked_by || {}; if (p.emoji) r.liked_by[role] = String(p.emoji).slice(0, 8); else delete r.liked_by[role]; await db.msgPut(r); if (V.conv === conv) updateRow(r); }
       else if (p.op === 'pin') { r.pinned = p.on ? true : undefined; if (!r.pinned) delete r.pinned; await db.msgPut(r); if (V.conv === conv) { updateRow(r); renderPinBar(); } }
+      else if (p.op === 'edit' && r.type === 'text' && (mine ? r.mine : !r.mine) && typeof p.text === 'string') { r.text = p.text.slice(0, 8000); r.edited = true; await db.msgPut(r); if (V.conv === conv) updateRow(r); }
+      else if (p.op === 'vote' && r.type === 'poll' && Array.isArray(p.sel)) { applyVote(r, ev.sender, p.sel); await db.msgPut(r); if (V.conv === conv) updateRow(r); }
       else if (p.op === 'del' && (mine ? r.mine : !r.mine)) { await db.msgDelete(r.id); await db.blobDel(r.id); if (V.conv === conv) removeRow(r.id); }
     } else if (!r && p.op === 'del' && !mine) await tombAdd(conv + ':' + String(p.id));
     return;
@@ -1995,7 +2042,7 @@ async function mxIncoming(roomId, ev, initial) {
   if (ev.type === 'org.intersect.ctrl') return;
   if (await db.msgGet(id)) return;
   if (await tombHas(conv + ':' + id)) return;
-  const rec = { id, conv, mine, ts: Number(p && p.ts) || ev.origin_server_ts || Date.now(), liked_by: {}, ...(mine ? { status: 'sent', progress: 1, uploaded: true } : {}) };
+  const rec = { eid: ev.event_id, id, conv, mine, ts: Number(p && p.ts) || ev.origin_server_ts || Date.now(), liked_by: {}, ...(mine ? { status: 'sent', progress: 1, uploaded: true } : {}) };
   const room = mxRooms[roomId];
   if (!mine && room && room.group) rec.nick = String(ev.sender).split(':')[0].replace(/^@/, '').slice(0, 24);
   if (!room.peer && !mine && !room.group) { room.peer = ev.sender; }
@@ -2003,6 +2050,7 @@ async function mxIncoming(roomId, ev, initial) {
   if (locked) Object.assign(rec, { type: 'locked', raw: locked });
   else if (!p) return;
   else if (p.t === 'text') Object.assign(rec, { type: 'text', text: String(p.text || '') });
+  else if (p.t === 'poll' && typeof p.q === 'string' && Array.isArray(p.opts)) Object.assign(rec, { type: 'poll', q: p.q.slice(0, 300), opts: p.opts.slice(0, 20).map((o) => ({ id: String(o.id).slice(0, 64), text: String(o.text).slice(0, 200) })), multi: !!p.multi, votes: {} });
   else if (p.t === 'gif') Object.assign(rec, { type: 'gif', kind: p.kind === 'sticker' ? 'sticker' : 'gif', url: String(p.url || ''), thumb: p.thumb, w: p.w, h: p.h, title: String(p.title || '').slice(0, 120) });
   else if (p.t === 'loc') { const lat = Number(p.lat), lon = Number(p.lon); if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) Object.assign(rec, { type: 'loc', lat, lon, acc: Math.max(0, Math.round(Number(p.acc) || 0)) }); else return; }
   else if (p.t === 'media') {
@@ -2030,6 +2078,7 @@ async function mxTransmit(rec) {
   if (rec.type === 'text') payload.text = rec.text;
   else if (rec.type === 'gif') Object.assign(payload, { kind: rec.kind, url: rec.url, thumb: rec.thumb, w: rec.w, h: rec.h, title: rec.title });
   else if (rec.type === 'loc') Object.assign(payload, { lat: rec.lat, lon: rec.lon, acc: rec.acc });
+  else if (rec.type === 'poll') Object.assign(payload, { q: rec.q, opts: rec.opts, multi: !!rec.multi });
   else {
     if (!rec.mxc) {
       setProgress(rec, 0, 'encrypting');
@@ -2044,8 +2093,12 @@ async function mxTransmit(rec) {
   }
   if (rec.reply) payload.reply = { id: rec.reply.id, by: rec.reply.mineQuoted ? 'me' : 'peer', snip: rec.reply.snip };
   // With a chat password: our own encrypted envelope. Without one: ordinary Matrix events every Matrix app understands.
-  let content;
-  if (key) content = { msgtype: 'm.notice', body: '🔒 Encrypted message', 'org.intersect.id': rec.id, 'org.intersect.enc': await encryptJson(key, payload, rec.id) };
+  let content, evType = 'm.room.message';
+  if (!key && rec.type === 'poll') {
+    evType = 'org.matrix.msc3381.poll.start';
+    content = { 'org.matrix.msc3381.poll.start': { question: { 'org.matrix.msc1767.text': rec.q, body: rec.q, msgtype: 'm.text' }, kind: 'org.matrix.msc3381.poll.disclosed', max_selections: rec.multi ? rec.opts.length : 1, answers: rec.opts.map((o) => ({ id: o.id, 'org.matrix.msc1767.text': o.text })) },
+      'org.matrix.msc1767.text': rec.q + '\n' + rec.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n'), 'org.intersect.id': rec.id };
+  } else if (key) content = { msgtype: 'm.notice', body: '🔒 Encrypted message', 'org.intersect.id': rec.id, 'org.intersect.enc': await encryptJson(key, payload, rec.id) };
   else if (rec.type === 'text') content = { msgtype: 'm.text', body: rec.text, 'org.intersect.id': rec.id };
   else if (rec.type === 'gif') content = { msgtype: 'm.text', body: rec.url, 'org.intersect.id': rec.id, 'org.intersect.p': payload };
   else if (rec.type === 'loc') content = { msgtype: 'm.location', body: 'Location', geo_uri: `geo:${rec.lat},${rec.lon}`, 'org.intersect.id': rec.id };
@@ -2057,7 +2110,7 @@ async function mxTransmit(rec) {
     if (rec.grp) content['org.intersect.grp'] = { grp: rec.grp, gi: rec.gi, gn: rec.gn };
   }
   if (rec.reply && !key) content['org.intersect.reply'] = payload.reply;
-  await mx.send(roomId, 'm.room.message', content, rec.id);
+  rec.eid = await mx.send(roomId, evType, content, rec.id);
   rec.status = 'sent'; rec.progress = 1; rec.phase = '';
   await db.msgPut(rec); updateRow(rec); updateSendBar();
 }
@@ -2142,10 +2195,21 @@ function openInvite(id) {
       h('button', { class: 'btn', style: { flex: 1 }, onclick: async () => { try { await mx.join(id); delete mxInvites[id]; await mxResolve(id); if (pw.value) await mxSetPassword(id, pw.value); await mxSave(); sh.close(); renderSidebar(); openConv(MX + id); } catch { toast('Could not join'); } } }, 'Accept'),
       h('button', { class: 'btn ghost', style: { flex: 1 }, onclick: async () => { try { await mx.leave(id); } catch {} delete mxInvites[id]; await mxSave(); sh.close(); renderSidebar(); } }, 'Decline'))), { center: true });
 }
+function openMxInvitePeople(roomId) {
+  const who = h('input', { class: 'input', placeholder: '@name:server, @other:server', autocapitalize: 'none', spellcheck: 'false' }), err = h('div', { class: 'err' });
+  const sh = openSheet('Invite people', h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = '';
+    const list = who.value.split(/[,\s]+/).filter(Boolean);
+    if (!list.length || list.some((u) => !/^@[^:\s]+:[^\s]+$/.test(u))) return (err.textContent = 'Use @name:server');
+    try { for (const u of list) await mx.invite(roomId, u); mxResolve(roomId).then(() => { mxRooms[roomId].group = true; mxSave(); renderSidebar(); }); sh.close(); toast('Invited'); }
+    catch (ex) { err.textContent = ex.status === 403 ? 'You are not allowed to invite here.' : (ex.message || 'Could not invite'); }
+  } }, who, err, h('button', { class: 'btn', type: 'submit', style: { width: '100%' } }, 'Send invitations')), { center: true });
+}
 function openMxChatMenu(conv) {
   const id = mxRoomOf(conv), r = mxRooms[id] || {};
   const sh = openSheet(r.name || 'Matrix chat', h('div', {},
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openMxPassword(id); } }, 'Chat password'),
+    h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openMxInvitePeople(id); } }, 'Invite people'),
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); clearLocalChat(conv); } }, 'Clear messages on this device'),
     h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); mxDeleteChat(conv); } }, 'Delete chat')), { center: true });
 }
@@ -2175,6 +2239,8 @@ function sideMenu(e) {
     S.conv && !isNarrow() && [ic.search, 'Search in chat', openSearch],
     [ic.qr, 'Share profile', openShareProfile],
     [ic.qr, 'Scan QR', openScanQr],
+    mx.account() && [ic.lock, 'Sessions', openSessions],
+    [ic.help, 'About', openAbout],
     [ic.gear, 'Settings', openSettings]]);
 }
 const isNarrow = () => matchMedia('(max-width: 820px)').matches;
@@ -2183,6 +2249,7 @@ function chatMenu(e, conv) {
     [ic.search, 'Search in chat', openSearch],
     [ic.image, 'Shared media', () => openMediaPanel()],
     isMx(conv) && [ic.lock || ic.gear, 'Chat password', () => openMxPassword(mxRoomOf(conv))],
+    isMx(conv) && [ic.userPlus, 'Invite people', () => openMxInvitePeople(mxRoomOf(conv))],
     (!S.me.isAdmin || isMx(conv)) && [ic.close, isMx(conv) ? 'Delete chat' : 'Clear chat', () => (isMx(conv) ? mxDeleteChat(conv) : clearLocalChat(conv))],
     !isMx(conv) && [muteText(conv) ? ic.bellOff : ic.bell, muteText(conv) ? 'Muted · change' : 'Mute notifications', () => openMuteSheet(conv)],
     S.me.isAdmin && !isMx(conv) && [ic.dotsV, 'Chat options', () => openChatMenu(conv)],
@@ -2373,6 +2440,7 @@ function openAddChat() {
   const go = (fn) => () => { sh.close(); fn(); };
   const sh = openSheet('Add chat', h('div', { class: 'add-list' },
     h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(openMatrixNew) }, 'Matrix user'),
+    h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(openMatrixRoom) }, 'Matrix room'),
     h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openServerSheet()) }, 'Intersect user'),
     S.me.isAdmin && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openUserSheet()) }, 'Create user'),
     S.me.isAdmin && h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: go(() => openExistingSheet()) }, 'Add existing user to this device')), { center: true });
@@ -2430,6 +2498,91 @@ async function mxDeleteChat(conv) {
   renderSidebar(); toast('Chat deleted');
 }
 
+
+// ======================================================= polls
+function applyVote(r, sender, ids) {
+  const ok = new Set(r.opts.map((o) => o.id));
+  const sel = [...new Set(ids.map(String))].filter((i) => ok.has(i)).slice(0, r.multi ? 20 : 1);
+  r.votes = r.votes || {}; if (sel.length) r.votes[sender] = sel; else delete r.votes[sender];
+}
+async function castVote(rec, optId) {
+  const meId = mx.account() && mx.account().userId; if (!meId) return;
+  const cur = (rec.votes || {})[meId] || [];
+  const sel = rec.multi ? (cur.includes(optId) ? cur.filter((x) => x !== optId) : [...cur, optId]) : (cur.includes(optId) ? [] : [optId]);
+  applyVote(rec, meId, sel); await db.msgPut(rec); updateRow(rec);
+  const roomId = mxRoomOf(rec.conv);
+  if (rec.eid && !(await mxKey(roomId))) { try { await mx.send(roomId, 'org.matrix.msc3381.poll.response', { 'm.relates_to': { rel_type: 'm.reference', event_id: rec.eid }, 'org.matrix.msc3381.poll.response': { answers: sel } }, newId()); } catch { toast('Could not send your vote'); } }
+  else mxCtrl(rec.conv, { op: 'vote', id: rec.id, sel });
+}
+function openPollSheet() {
+  if (!V.conv || !isMx(V.conv)) return;
+  const conv = V.conv;
+  const q = h('input', { class: 'input', placeholder: 'Ask a question', maxlength: 200 });
+  const optsBox = h('div', { class: 'poll-edit' });
+  const addOpt = () => { if (optsBox.children.length < 10) optsBox.append(h('input', { class: 'input', placeholder: 'Option ' + (optsBox.children.length + 1), maxlength: 100, style: { marginTop: '6px' } })); };
+  addOpt(); addOpt();
+  let multi = false;
+  const sw = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': 'false', onclick: () => { multi = !multi; sw.classList.toggle('on', multi); sw.setAttribute('aria-checked', String(multi)); } }, h('i', {}));
+  const err = h('div', { class: 'err' });
+  const sh = openSheet('Create poll', h('div', {}, q, optsBox,
+    h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginTop: '8px' }, onclick: addOpt }, 'Add option'),
+    h('div', { class: 'list-row' }, h('div', {}, 'Allow multiple answers'), sw), err,
+    h('button', { class: 'btn', style: { width: '100%' }, onclick: async () => {
+      const texts = [...optsBox.querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+      if (!q.value.trim()) return (err.textContent = 'Write a question.');
+      if (texts.length < 2) return (err.textContent = 'Add at least two options.');
+      sh.close();
+      await addOutgoing({ id: newId(), conv, mine: true, ts: Date.now(), type: 'poll', q: q.value.trim(), opts: texts.map((t, i) => ({ id: 'o' + (i + 1), text: t })), multi, votes: {}, status: 'sending', liked_by: {} });
+    } }, 'Send poll')), { center: true });
+  q.focus();
+}
+
+// ======================================================= about / Matrix sessions / Matrix rooms
+const APP_VERSION = '27';
+function openAbout() {
+  openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
+    h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });
+}
+async function openSessions() {
+  const list = h('div', { class: 'list' }, h('div', { class: 'muted', style: { padding: '8px' } }, 'Loading…'));
+  const sh = openSheet('Sessions', h('div', {}, h('p', { class: 'muted' }, 'Where this Matrix account is logged in.'), list), { center: true });
+  try {
+    const [me, devs] = await Promise.all([mx.whoami().catch(() => ({})), mx.devices()]);
+    devs.sort((a, b) => (b.last_seen_ts || 0) - (a.last_seen_ts || 0));
+    list.replaceChildren(...devs.map((d) => {
+      const cur = d.device_id === me.device_id;
+      return h('div', { class: 'list-row' }, h('div', { style: { minWidth: 0 } },
+        h('div', { style: { fontWeight: 600 } }, (d.display_name || d.device_id) + (cur ? ' (this device)' : '')),
+        h('div', { class: 'muted' }, [d.last_seen_ts ? new Date(d.last_seen_ts).toLocaleString() : 'never seen', d.last_seen_ip].filter(Boolean).join(' · '))),
+        !cur && h('button', { class: 'btn ghost', onclick: () => confirmLogoutDevice(d, sh) }, 'Log out'));
+    }));
+  } catch (e) { list.replaceChildren(h('div', { class: 'err' }, e.status === 0 ? 'Could not reach the homeserver.' : 'Could not load sessions: ' + (e.message || e.code || ''))); }
+}
+function confirmLogoutDevice(d, parent) {
+  const pw = h('input', { class: 'input', type: 'password', placeholder: 'Your Matrix password' }), err = h('div', { class: 'err' });
+  const sh = openSheet('Log out session', h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = '';
+    try { await mx.deleteDevice(d.device_id, pw.value); sh.close(); parent.close(); toast('Session logged out'); openSessions(); }
+    catch (ex) { err.textContent = ex.status === 401 || ex.status === 403 ? 'Wrong password.' : 'This homeserver does not allow it here. Manage sessions in your account settings on its website.'; }
+  } }, h('p', {}, (d.display_name || d.device_id)), pw, err, h('button', { class: 'btn danger', type: 'submit', style: { width: '100%' } }, 'Log out')), { center: true });
+}
+function openMatrixRoom() {
+  if (!mx.account()) return openMatrixLogin(() => openMatrixRoom());
+  const alias = h('input', { class: 'input', placeholder: '#room:matrix.org or !id:server', autocapitalize: 'none', spellcheck: 'false' });
+  const name = h('input', { class: 'input', placeholder: 'New room name', style: { marginTop: '2px' } });
+  const addr = h('input', { class: 'input', placeholder: 'Address (optional), e.g. my-room', autocapitalize: 'none', spellcheck: 'false', style: { display: 'none', marginTop: '2px' } });
+  let rule = 'invite';
+  const seg = h('div', { class: 'seg', style: { margin: '8px 0' } }, [['invite', 'Invite only'], ['public', 'Public']].map(([v, l]) => h('button', { type: 'button', class: v === rule ? 'on' : '', onclick: (e) => { rule = v; seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === e.currentTarget)); addr.style.display = v === 'public' ? '' : 'none'; hint.textContent = v === 'public' ? 'Anyone who knows the room address or ID can join without an invitation.' : 'Only people you invite later (chat ⋮ menu → Invite people) can join.'; } }, l)));
+  const hint = h('div', { class: 'muted' }, 'Only people you invite later (chat ⋮ menu → Invite people) can join.');
+  const err = h('div', { class: 'err' });
+  const done = async (roomId, extra = {}) => { mxRooms[roomId] = { ...(mxRooms[roomId] || { id: roomId, name: null, peer: null }), ...extra }; await mxResolve(roomId); mxRooms[roomId].group = true; if (extra.name) mxRooms[roomId].name = extra.name; await mxSave(); sh.close(); renderSidebar(); openConv(MX + roomId); };
+  const sh = openSheet('Matrix room', h('div', {},
+    h('div', { class: 'sec' }, 'Join a room'), alias,
+    h('button', { class: 'btn ghost', style: { width: '100%', margin: '8px 0 14px' }, onclick: async (e) => { err.textContent = ''; const a = alias.value.trim(); if (!/^[#!][^:\s]+:[^\s]+$/.test(a)) return (err.textContent = 'Use #room:server or !id:server'); e.currentTarget.disabled = true; try { const r = await mx.join(a); await done(r.room_id || a, { alias: a }); } catch (ex) { err.textContent = ex.status === 403 ? 'You are not allowed to join that room.' : ex.status === 404 ? 'Room not found.' : (ex.message || 'Could not join'); e.currentTarget.disabled = false; } } }, 'Join room'),
+    h('div', { class: 'sec' }, 'Create a room'), name, seg, addr, hint,
+    h('button', { class: 'btn', style: { width: '100%', marginTop: '10px' }, onclick: async (e) => { err.textContent = ''; if (!name.value.trim()) return (err.textContent = 'Give the room a name.'); const al = addr.value.trim().toLowerCase().replace(/^#/, '').replace(/:.*$/, ''); if (rule === 'public' && al && !/^[a-z0-9._=-]+$/.test(al)) return (err.textContent = 'Address: letters, numbers and . _ - only'); e.currentTarget.disabled = true; try { const id = await mx.createRoom(name.value.trim(), rule, rule === 'public' ? al : ''); await done(id, { name: name.value.trim() }); } catch (ex) { err.textContent = ex.errcode === 'M_ROOM_IN_USE' || ex.code === 'M_ROOM_IN_USE' ? 'That address is taken.' : (ex.message || 'Could not create the room'); e.currentTarget.disabled = false; } } }, 'Create room'),
+    err), { center: true });
+}
 
 // ======================================================= share profile / scan QR
 async function qrSvg(text) {
@@ -2489,6 +2642,7 @@ function openScanQr() {
 const snipOf = (r) => r.type === 'text' ? r.text.replace(/\s+/g, ' ').slice(0, 80)
   : r.type === 'gif' ? (r.kind === 'sticker' ? 'Sticker' : 'GIF')
   : r.type === 'loc' ? '📍 Location'
+  : r.type === 'poll' ? '📊 ' + (r.q || 'Poll')
   : r.type === 'media' ? (r.kind === 'image' ? '📷 Photo' : r.kind === 'video' ? '🎬 Video' : r.kind === 'voice' ? '🎤 Voice message' : '📎 ' + (r.name || 'File'))
   : 'Message';
 // reply info as it travels: by = who wrote the quoted message from the SENDER's point of view
@@ -2497,6 +2651,7 @@ function cleanReply(r, fromMe) {
   return { id: cleanId(r.id), mineQuoted: fromMe ? r.by === 'me' : r.by === 'peer', snip: String(r.snip || '').slice(0, 80) };
 }
 function startReply(rec) {
+  V.edit = null;
   V.replyTo = { id: rec.id, conv: rec.conv, mine: !!rec.mine, snip: snipOf(rec) };
   const who = rec.mine ? 'yourself' : (rec.nick || profileOf(rec.conv).displayName || 'them');
   replyBar.replaceChildren(h('div', { class: 'rb-body' }, h('div', { class: 'rb-who' }, 'Replying to ' + who), h('div', { class: 'rb-snip' }, V.replyTo.snip)),
@@ -2505,7 +2660,28 @@ function startReply(rec) {
   replyBar.querySelector('button').addEventListener('pointerdown', (e) => e.preventDefault());
   if (!S.settings.vkb) inputEl.focus(); else inputEl.focus({ preventScroll: true });
 }
-function clearReply() { V.replyTo = null; if (replyBar) { replyBar.style.display = 'none'; replyBar.replaceChildren(); } }
+// ---- edit own text messages (Matrix: standard m.replace edit that every Matrix app shows; password chats / Intersect: encrypted control message)
+function startEdit(rec) {
+  clearReply(); V.edit = { id: rec.id, conv: rec.conv };
+  replyBar.replaceChildren(h('div', { class: 'rb-body' }, h('div', { class: 'rb-who' }, 'Editing message'), h('div', { class: 'rb-snip' }, snipOf(rec))),
+    h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Cancel edit', html: ic.close, onclick: () => { clearReply(); inputEl.value = ''; autoGrow(); syncSend(); } }));
+  replyBar.style.display = '';
+  replyBar.querySelector('button').addEventListener('pointerdown', (e) => e.preventDefault());
+  inputEl.value = rec.text; autoGrow(); syncSend();
+  if (!S.settings.vkb) inputEl.focus(); else inputEl.focus({ preventScroll: true });
+}
+async function doEdit(text) {
+  const ed = V.edit; clearReply(); inputEl.value = ''; autoGrow(); syncSend();
+  const rec = ed && await db.msgGet(ed.id);
+  if (!rec || rec.text === text) return;
+  rec.text = text.slice(0, 8000); rec.edited = true;
+  await db.msgPut(rec); V.recs.set(rec.id, rec); updateRow(rec);
+  if (isMx(rec.conv) && rec.eid && !(await mxKey(mxRoomOf(rec.conv)))) {
+    const n = newId();
+    try { await mx.send(mxRoomOf(rec.conv), 'm.room.message', { msgtype: 'm.text', body: '* ' + rec.text, 'm.new_content': { msgtype: 'm.text', body: rec.text }, 'm.relates_to': { rel_type: 'm.replace', event_id: rec.eid }, 'org.intersect.id': n }, n); } catch { toast('Could not send the edit'); }
+  } else sendCtrl(rec.conv, { op: 'edit', id: rec.id, text: rec.text });
+}
+function clearReply() { V.edit = null; V.replyTo = null; if (replyBar) { replyBar.style.display = 'none'; replyBar.replaceChildren(); } }
 function quoteEl(rec) {
   const rp = rec.reply;
   const who = rp.mineQuoted ? 'You' : (rec.mine ? (profileOf(rec.conv).displayName || 'Them') : (rec.nick || profileOf(rec.conv).displayName || 'Them'));

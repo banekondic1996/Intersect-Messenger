@@ -5,7 +5,7 @@
 
 const FILTER = JSON.stringify({
   room: {
-    timeline: { limit: 40, types: ['m.room.message', 'm.room.encrypted', 'org.intersect.ctrl'] },
+    timeline: { limit: 40, types: ['m.room.message', 'm.room.encrypted', 'org.intersect.ctrl', 'org.matrix.msc3381.poll.start', 'org.matrix.msc3381.poll.response', 'm.poll.start', 'm.poll.response'] },
     state: { lazy_load_members: true, types: ['m.room.member'] },
     ephemeral: { types: [] }, account_data: { types: [] },
   },
@@ -33,7 +33,7 @@ export function createMatrix({ load, save }) {
     } catch (e) { if (e && e.name === 'AbortError') throw e; throw new MxError(0, 'offline'); }
     if (raw) return res;
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new MxError(res.status, data.errcode, data.error);
+    if (!res.ok) throw Object.assign(new MxError(res.status, data.errcode, data.error), { data });
     return data;
   }
 
@@ -78,6 +78,18 @@ export function createMatrix({ load, save }) {
   const leave = (roomId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/leave`, {}).then(() => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/forget`, {}).catch(() => {}));
   const members = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/joined_members`).then((r) => r.joined || {});
   const profile = (userId) => req('GET', `/_matrix/client/v3/profile/${enc(userId)}`, undefined, { auth: false }).catch(() => ({}));
+  // joinRule 'invite' (private_chat) or 'public' (anyone who knows the address / id can join; not listed in the directory)
+  const createRoom = (name, joinRule = 'invite', alias) => req('POST', '/_matrix/client/v3/createRoom', { name, preset: joinRule === 'public' ? 'public_chat' : 'private_chat', visibility: 'private', ...(alias ? { room_alias_name: alias } : {}) }).then((r) => r.room_id);
+  const invite = (roomId, userId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/invite`, { user_id: userId });
+  const whoami = () => req('GET', '/_matrix/client/v3/account/whoami');
+  const devices = () => req('GET', '/_matrix/client/v3/devices').then((r) => r.devices || []);
+  async function deleteDevice(id, password) { // needs "user-interactive auth": first call returns a session, second proves the password
+    try { await req('DELETE', `/_matrix/client/v3/devices/${enc(id)}`, {}); return; } catch (e) {
+      if (e.status !== 401 || !e.data || !e.data.session) throw e;
+      const user = st.userId.replace(/^@/, '').split(':')[0];
+      await req('DELETE', `/_matrix/client/v3/devices/${enc(id)}`, { auth: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password, session: e.data.session } });
+    }
+  }
   const send = (roomId, type, content, txn) => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/send/${enc(type)}/${enc(txn)}`, content).then((r) => r.event_id);
 
   // ---- media
@@ -120,5 +132,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, logout, discover, createDm, join, leave, members, profile, send, upload, download, start, stop, isRunning: () => running };
+  return { init, account, login, logout, discover, createDm, join, leave, members, profile, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }

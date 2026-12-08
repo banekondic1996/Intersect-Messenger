@@ -580,3 +580,13 @@ button, .btn { text-shadow: 0 0 3px #6a6a6a; }
 
 .mic-pop { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(120px + env(safe-area-inset-bottom)); width: min(300px, 86vw); padding: 14px 16px; border-radius: 18px; background: rgba(28,28,32,.94); color: #fff; z-index: 5; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 10px 34px rgba(0,0,0,.45); }
 .mic-pop .range { width: 100%; }
+
+.foot .edited { opacity: .65; font-size: 11px; margin-right: 2px; }
+
+.bubble.poll { min-width: min(260px, 78vw); }
+.poll-q { font-weight: 700; margin-bottom: 8px; }
+.poll-opt { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; margin: 4px 0; padding: 9px 12px; border: 1px solid rgba(128,128,128,.35); border-radius: 12px; background: none; color: inherit; font: inherit; text-align: left; overflow: hidden; cursor: pointer; }
+.poll-opt i { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(var(--accent-rgb), .28); transition: width .3s; pointer-events: none; }
+.poll-opt.sel { border-color: rgb(var(--accent-rgb)); font-weight: 600; }
+.poll-opt .po-t, .poll-opt .po-n { position: relative; }
+.poll-meta { font-size: 12px; opacity: .7; margin: 6px 0 2px; }
