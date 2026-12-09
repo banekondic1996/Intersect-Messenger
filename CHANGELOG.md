@@ -1,5 +1,62 @@
 <pre>
 Version 28:
--Menstrual calendar addition
--Bug fixes 
+-Added the menstrual calendar, with the 🩸 button, phase colours, status text and the "Share menstrual state" emoji.
+-Removed Google login from the app, the server and the docs.
+-First attempt at the first-tap-after-swipe problem: leaving the chat on swipe now happens immediately.
+
+Version 29:
+-Added the "Hidden options" switch, which controls whether the menstrual calendar shows in Settings.
+-Added "Fading messages": text goes transparent and photos go black after a while, and a tap reveals them again.
+-Fixed the empty gap on the right of the chat list, which my own button style had caused.
+-Fixed the name emoji sync. Matrix profile lookups are now logged in, each side updates separately, and failures show a message.
+
+Version 30:
+-Long chat titles slide instead of showing "…".
+-Fading is now gradual, not instant.
+-The name emoji shows 🩸 on period days. Earlier there was none on those days, which probably explained "no emoji".
+-Added "Remove background during video call", which uses a random picsum wallpaper and runs on your device. There is also a button in the call.
+
+Version 31:
+-Added Status (Auto, Busy, Invisible). Busy declines calls automatically, and Invisible shows you as offline.
+-Calls always ring now (no "They are offline" block), and chats show call entries: duration, missed, declined, no answer.
+-After 2 wrong passwords, login locks for 10 seconds, on the client and the server.
+-Matrix chats got read receipts (double checkmark), a typing indicator and Block user.
+-Renamed "Delete chat" to "Clear chat".
+-Layout: "Intersect Messenger" is 17px on PC and .item padding is 8px.
+
+Version 32:
+-The Status menu item uses coloured circles, and trash and stop icons replace the old ones.
+-Matrix chats got Mute notifications.
+-The Matrix header shows the other person's online or away status instead of the "password" text.
+-The menstrual calendar was reworked to standard cycle timing, so labels and emojis agree.
+
+Version 33:
+-Fixed the menu icons so they are centred.
+-Calendar taps stay instant. The name update moved off the tap path.
+
+Version 34:
+-Matrix users get a "Name" field in Settings like Intersect users have.
+-The name emoji updates once, when you close the calendar.
+
+Version 35:
+-The Settings section is called "Name" and the field shows the emoji.
+-For Matrix, the emoji now goes into your name inside each chat, not your global profile.
+-The emoji is rechecked every 30 minutes, so it changes daily.
+
+Version 36:
+-A muted Matrix chat shows "Muted" under the name.
+-Added a "Blocked users" list with Unblock.
+-Second attempt at the first-tap-after-swipe problem: once a horizontal swipe is recognised, the browser's own scrolling is cancelled.
+-Added the PIN screen lock. It locks when the app is minimised or started fresh and encrypts the chat password keys with your PIN.
+
+Version 37:
+-The PIN pad shows one dot per digit.
+-The lock screen is opaque.
+-Your login and Matrix token are encrypted while locked, and the page reloads so the chat is gone from the screen.
+-"Blocked users" moved under "Sessions".
+
+Version 38:
+-The lock encrypts your whole message history and all media with the PIN. Media is decrypted only when opened.
+-No blur on the lock screen.
+-On a PC (mouse and a wide window), a lock button replaces automatic locking. It sits above the 🩸 button if that is on.
 </pre>
