@@ -41,6 +41,7 @@ export const kvDel = (k) => tx('kv', 'readwrite', (s) => { s.delete(k); });
 export const keyGet = (u) => tx('keys', 'readonly', (s) => req(s.get(u)));
 export const keySet = (u, k) => tx('keys', 'readwrite', (s) => { s.put(k, u); });
 export const keyDel = (u) => tx('keys', 'readwrite', (s) => { s.delete(u); });
+export const keysAll = () => tx('keys', 'readonly', (s) => { const a = req(s.getAllKeys()), b = req(s.getAll()); return Promise.all([a, b]).then(([ks, vs]) => ks.map((k, i) => [k, vs[i]])); });
 export const keysClear = () => tx('keys', 'readwrite', (s) => { s.clear(); });
 
 export const msgPut = (m) => tx('msgs', 'readwrite', (s) => { s.put(m); });
@@ -74,7 +75,12 @@ export async function allMsgIdsBefore(ts) {
   }));
 }
 
-export const blobGet = (id) => tx('blobs', 'readonly', (s) => req(s.get(id)));
+let blobHook = null;   // set by the screen lock: opens media that was sealed with the PIN
+export const setBlobHook = (fn) => { blobHook = fn; };
+export const blobGetRaw = (id) => tx('blobs', 'readonly', (s) => req(s.get(id)));
+export const blobGet = async (id) => { const v = await blobGetRaw(id); return v && v.sealed && blobHook ? blobHook(v) : v; };
+export const blobIds = () => tx('blobs', 'readonly', (s) => req(s.getAllKeys()));
+export const msgsAll = () => tx('msgs', 'readonly', (s) => req(s.getAll()));
 export const blobSet = (id, b) => tx('blobs', 'readwrite', (s) => { s.put(b, id); });
 export const blobDel = (id) => tx('blobs', 'readwrite', (s) => { s.delete(id); });
 export const blobsClear = () => tx('blobs', 'readwrite', (s) => { s.clear(); });

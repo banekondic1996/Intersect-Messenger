@@ -96,6 +96,12 @@ export function createMatrix({ load, save }) {
   const receipt = (roomId, eventId, priv) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/receipt/${priv ? 'm.read.private' : 'm.read'}/${enc(eventId)}`, {});
   const ignored = () => req('GET', `/_matrix/client/v3/user/${enc(st.userId)}/account_data/m.ignored_user_list`).then((r) => Object.keys(r.ignored_users || {})).catch((e) => (e && e.status === 404 ? [] : Promise.reject(e)));
   const setIgnored = (list) => req('PUT', `/_matrix/client/v3/user/${enc(st.userId)}/account_data/m.ignored_user_list`, { ignored_users: Object.fromEntries(list.map((u) => [u, {}])) });
+  // your display name inside one room only (leaves the global profile untouched)
+  const setRoomName = async (roomId, name) => {
+    const path = `/_matrix/client/v3/rooms/${enc(roomId)}/state/m.room.member/${enc(st.userId)}`;
+    const cur = await req('GET', path).catch(() => ({}));
+    return req('PUT', path, { ...cur, membership: 'join', displayname: name });
+  };
   const presence = (userId) => req('GET', `/_matrix/client/v3/presence/${enc(userId)}/status`);
   const setPresence = (p) => req('PUT', `/_matrix/client/v3/presence/${enc(st.userId)}/status`, { presence: p });
   const send = (roomId, type, content, txn) => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/send/${enc(type)}/${enc(txn)}`, content).then((r) => r.event_id);
@@ -140,5 +146,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, logout, discover, createDm, join, leave, members, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
+  return { init, account, login, logout, discover, createDm, join, leave, members, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }

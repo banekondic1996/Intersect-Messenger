@@ -630,3 +630,44 @@ button, .btn { text-shadow: 0 0 3px #6a6a6a; }
 .bubble.callmsg .cicon { display: inline-flex; opacity: .85; } .bubble.callmsg .cicon svg { width: 18px; height: 18px; }
 .bubble.callmsg.missed .txt, .bubble.callmsg.missed .cicon { color: #ff6b6b; }
 .pop button span { display: flex; align-items: center; justify-content: center; }
+
+/* ---- screen lock ---- */
+.lockscr { position: fixed; inset: 0; z-index: 100000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 24px; padding-bottom: calc(24px + env(safe-area-inset-bottom));
+  background: radial-gradient(120% 90% at 50% 0%, rgba(var(--accent-rgb), .30), transparent 60%), #0b0e14; color: #fff; animation: lkIn .4s cubic-bezier(.2, .8, .2, 1); user-select: none; -webkit-user-select: none; }
+@keyframes lkIn { from { opacity: 0; transform: scale(1.12); } to { opacity: 1; transform: none; } }
+.lockscr.out { animation: lkOut .6s cubic-bezier(.3, .7, .2, 1) forwards; pointer-events: none; }
+@keyframes lkOut { to { opacity: 0; transform: scale(1.6); } }
+#root.unlocking { animation: appIn .65s cubic-bezier(.2, .8, .2, 1); }
+@keyframes appIn { from { transform: scale(.88); opacity: .5; } to { transform: none; opacity: 1; } }
+.lk-top { display: flex; flex-direction: column; align-items: center; gap: 10px; min-height: 150px; }
+.lk-lock svg { width: 34px; height: 34px; opacity: .9; }
+.lk-title { font-size: 20px; font-weight: 700; letter-spacing: .2px; }
+.lk-msg { font-size: 13px; opacity: .7; min-height: 18px; text-align: center; transition: color .2s, opacity .2s; }
+.lk-msg.err { color: #ff6b6b; opacity: 1; }
+.lk-ind { position: relative; width: 16px; height: 16px; margin-top: 8px; }
+.lk-ind i { position: absolute; inset: 0; border-radius: 50%; background: rgb(var(--accent-rgb)); box-shadow: 0 0 18px rgba(var(--accent-rgb), .9); }
+.lk-ind.bump i { animation: lkBump .28s ease; }
+.lk-ind.work i { animation: lkWork .7s infinite ease-in-out; }
+@keyframes lkBump { 40% { transform: scale(1.9); } }
+@keyframes lkWork { 50% { transform: scale(.5); opacity: .5; } }
+.lk-ring { position: absolute; inset: 0; border-radius: 50%; border: 2px solid rgba(var(--accent-rgb), .9); animation: lkRing .7s ease-out forwards; pointer-events: none; }
+@keyframes lkRing { to { transform: scale(5); opacity: 0; } }
+.lk-pad { display: grid; grid-template-columns: repeat(3, 76px); gap: 16px; }
+.lk-pad.shake { animation: lkShake .45s; }
+@keyframes lkShake { 20%, 60% { transform: translateX(-12px); } 40%, 80% { transform: translateX(12px); } }
+.lk-key { position: relative; overflow: hidden; width: 76px; height: 76px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .14); background: rgba(255, 255, 255, .08); color: #fff; font: 500 29px/1 inherit; display: grid; place-items: center; cursor: pointer; transition: transform .12s, background .2s; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.lk-key:active { transform: scale(.9); background: rgba(var(--accent-rgb), .45); }
+.lk-key.fn { background: transparent; border-color: transparent; }
+.lk-key.ok { background: rgba(var(--accent-rgb), .8); border-color: transparent; }
+.lk-rip { position: absolute; left: 50%; top: 50%; width: 10px; height: 10px; margin: -5px; border-radius: 50%; background: rgba(255, 255, 255, .55); animation: lkRip .55s ease-out forwards; pointer-events: none; }
+@keyframes lkRip { to { transform: scale(14); opacity: 0; } }
+.lk-cancel { position: absolute; top: calc(16px + env(safe-area-inset-top)); right: 16px; background: transparent; border: 0; color: #fff; font: inherit; opacity: .8; padding: 8px 12px; cursor: pointer; }
+@media (max-height: 640px) { .lk-pad { gap: 10px; grid-template-columns: repeat(3, 64px); } .lk-key { width: 64px; height: 64px; font-size: 25px; } .lk-top { min-height: 110px; } }
+
+.lk-dots { display: flex; gap: 10px; align-items: center; justify-content: center; min-height: 18px; margin-top: 8px; flex-wrap: wrap; max-width: 220px; }
+.lk-dots i { width: 14px; height: 14px; border-radius: 50%; background: rgb(var(--accent-rgb)); box-shadow: 0 0 14px rgba(var(--accent-rgb), .85); animation: lkDot .25s cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes lkDot { from { transform: scale(0); } to { transform: scale(1); } }
+.lk-dots.work i { animation: lkWork .7s infinite ease-in-out; }
+
+.lock-fab { right: 14px; } .lock-fab svg { width: 22px; height: 22px; }
+.lock-fab.stack { bottom: calc(14px + 46px + 10px + env(safe-area-inset-bottom)); }

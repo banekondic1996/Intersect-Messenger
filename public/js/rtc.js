@@ -518,7 +518,7 @@ export function createRtc(env) {
   const isOnline = (conv) => (env.alwaysOnline && env.alwaysOnline(conv)) || !!(presence.get(conv) || {}).online;
   return {
     supported,
-    startCall, sendFile, peek, isOnline, isBusy,
+    startCall, sendFile, peek, isOnline, isBusy, active: () => !!cur,
     busy: () => !!(cur || ring),
     onSignal: (m) => { chain = chain.then(() => handle(m)).catch(() => {}); },
     onPresence: (m) => { if (m && typeof m.conv === 'string') { presence.set(m.conv, { online: !!m.online, busy: !!m.busy, at: Date.now() }); env.changed(); } },

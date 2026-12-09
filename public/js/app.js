@@ -2,6 +2,7 @@
 import { h, $, toast, openSheet, ic, EMOJI, QUICK_REACTIONS, fmtTime, fmtDay, fmtDur, linkify, hexToRgb } from './ui.js';
 import * as db from './db.js';
 import * as cy from './cycle.js';
+import * as lock from './lock.js';
 import { api, setCreds, getCreds, setDevice, checkPassword } from './api.js';
 import { deriveKeys, normUser, randomPassword, newId, encryptJson, decryptJson, encryptFile, decryptFile, exportKeyB64, importKeyB64, lockBlob, unlockBlob } from './crypto.js';
 import { LIMITS, fmtSize, compressImage, makeAvatar, videoMeta, VoiceRecorder, klipyPick, isKlipyUrl, renderTextImage, getPosition, osmTile } from './media.js';
@@ -74,12 +75,14 @@ async function init() {
     vv.addEventListener('resize', fit); fit();
   }
   const settle = () => resetKeyboardFocus();
+  window.addEventListener('pagehide', () => lockNow());
   window.addEventListener('pageshow', settle); window.addEventListener('focus', settle);
   let hiddenAt = Date.now();
+  setInterval(() => { if (S.me && S.settings.cycleShare && document.visibilityState === 'visible') syncCycleName(); }, 1800000);   // new day, new emoji
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') settle();
-    if (document.visibilityState === 'hidden') hiddenAt = Date.now();
-    if (document.visibilityState === 'visible' && S.me && S.settings.cycleShare && Date.now() - (window.__cyAt || 0) > 3600000) { window.__cyAt = Date.now(); syncCycleName(); }
+    if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); lockNow(); }
+    if (document.visibilityState === 'visible' && S.me && S.settings.cycleShare && Date.now() - (window.__cyAt || 0) > 1800000) { window.__cyAt = Date.now(); syncCycleName(); }
     if (document.visibilityState === 'visible' && !getCreds() && S.me && S.me.matrixOnly) flushOutbox();
     if (document.visibilityState === 'visible' && getCreds()) { if (Date.now() - hiddenAt > 20000 && S.ws && !document.querySelector('.call')) { const old = S.ws; S.ws = null; try { old.close(); } catch {} } connectWS(); pullInbox(); flushOutbox(); if (S.conv) markRead(S.conv); if (Date.now() - lastProfiles > 300000) { lastProfiles = Date.now(); refreshProfiles(); } }
   });
@@ -102,6 +105,7 @@ async function init() {
   resume();
 }
 async function resume() {
+  if (await lock.getCfg()) { lockOn = true; S.locked = true; lockSeal = Promise.resolve(); await unlockScreen(); }
   const session = await db.kvGet('session');
   if (session) { setCreds(session); startApp(); }
   else if ((await db.kvGet('mxOnly')) && (await mx.init())) startMatrixOnly();
@@ -466,7 +470,7 @@ function renderHead(conv) {
   headEl.replaceChildren(...[
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', html: ic.back, onclick: () => history.back() }),
     h('div', { onclick: () => viewAvatar(p), style: { cursor: 'zoom-in' }, 'aria-label': 'View profile picture' }, avatarEl(p, 40)),
-    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title', onclick: () => setTimeout(() => marquee(headEl.querySelector('.title')), 40) }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (mxTypingNow(conv) ? typingEl() : showUn ? mxIdOf(conv) : mxStatus(conv)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? (rtc.isBusy(conv) ? h('span', { class: 'online busy' }, 'busy') : h('span', { class: 'online' }, 'online')) : 'offline')),
+    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title', onclick: () => setTimeout(() => marquee(headEl.querySelector('.title')), 40) }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (mxTypingNow(conv) ? typingEl() : showUn ? mxIdOf(conv) : h('span', {}, mxStatus(conv), mt ? ' · ' + mt : null)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? (rtc.isBusy(conv) ? h('span', { class: 'online busy' }, 'busy') : h('span', { class: 'online' }, 'online')) : 'offline')),
     rtc.supported && !isRoom(conv) && !(isMx(conv) && (mxRooms[mxRoomOf(conv)] || {}).group) && h('button', { class: 'icon-btn', 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
     h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: (e) => chatMenu(e, conv) })].filter(Boolean));
 }
@@ -1352,7 +1356,7 @@ let pulling = false, again = false;
 let pullStart = 0;
 let lastPull = 0, lastProfiles = 0;
 async function pullInbox() {
-  if (!S.me || !getCreds()) return;
+  if (!S.me || !getCreds() || S.locked) return;
   if (pulling && Date.now() - pullStart < 45000) { again = true; return; } // a stuck pull (stalled request) must not block the queue forever
   pulling = true; pullStart = lastPull = Date.now();
   try {
@@ -1514,7 +1518,7 @@ function pickDirect() {
 }
 
 function connectWS() {
-  if (S.ws || !getCreds() || !S.me) return;
+  if (S.ws || !getCreds() || !S.me || S.locked) return;
   let ws, hb;
   api.statusHint = myStatus();
   try { ws = new WebSocket(api.wsUrl()); } catch { return; }
@@ -1647,7 +1651,7 @@ function openSettings() {
   const sh = openSheet('Settings', body);
   const render = () => {
     const s = S.settings;
-    const nameIn = h('input', { class: 'input', value: String(S.me.displayName || '').replace(cy.EMOJI_RE, ''), placeholder: S.me.matrixOnly ? 'Name' : 'Display name' });
+    const nameIn = h('input', { class: 'input', value: S.me.displayName || '', placeholder: S.me.matrixOnly ? 'Name' : 'Display name' });
     const nickIn = h('input', { class: 'input', value: S.nick || '', placeholder: 'Nickname', maxlength: 24 });
     const av = h('div', { style: { position: 'relative', cursor: 'pointer' }, onclick: () => {
       const i = h('input', { type: 'file', accept: 'image/*', style: { display: 'none' } });
@@ -1655,11 +1659,11 @@ function openSettings() {
       document.body.append(i); i.click();
     } }, avatarEl(S.me, 72));
     body.replaceChildren(...[
-      h('div', { class: 'sec' }, 'Profile'),
+      h('div', { class: 'sec' }, 'Name'),
       S.me.matrixOnly ? h('div', {},
         h('div', { class: 'field' }, nameIn),
         h('div', { class: 'muted', style: { marginTop: '6px' } }, (mx.account() || {}).userId + ' · visible to the people you chat with'),
-        h('button', { class: 'btn ghost', style: { marginTop: '10px' }, onclick: async () => { const n = nameIn.value.trim().slice(0, 34); if (!n) return toast('Enter a name'); try { await mx.setDisplayName(n); S.me.displayName = n; await syncCycleName(true, true); toast('Saved'); renderSidebar(); } catch { toast('Could not save'); } } }, 'Save name')) : isRoom(S.me.username) ? h('div', {},
+        h('button', { class: 'btn ghost', style: { marginTop: '10px' }, onclick: async () => { const n = nameIn.value.trim().slice(0, 34); if (!n) return toast('Enter a name'); try { const base = n.replace(cy.EMOJI_RE, '').trim() || n; await mx.setDisplayName(base); await db.kvSet('mxRoomNames', {}); S.me.displayName = base; await syncCycleName(true, true); toast('Saved'); renderSidebar(); render(); } catch { toast('Could not save'); } } }, 'Save name')) : isRoom(S.me.username) ? h('div', {},
         h('div', { class: 'muted' }, 'Shown next to your messages in the guest room'),
         h('div', { class: 'row-flex', style: { marginTop: '8px' } }, nickIn, h('button', { class: 'btn ghost', onclick: async () => { const n = nickIn.value.trim().slice(0, 24); if (n.length < 2) return toast('Nickname is too short'); S.nick = n; await db.kvSet('nick', n); toast('Saved'); } }, 'Save'))) : null,
       ...(isRoom(S.me.username) || S.me.matrixOnly ? [] : [
@@ -1714,6 +1718,15 @@ function openSettings() {
       s.hidden && s.cycle && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Share menstrual state'), h('div', { class: 'muted' }, 'Adds a mood emoji to the end of your name, based on where you are in your cycle.')),
         h('button', { class: 'switch' + (s.cycleShare ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.cycleShare), onclick: async () => { s.cycleShare = !s.cycleShare; await saveSettings(); syncCycleName(true, true); render(); } }, h('i', {}))),
       h('div', { class: 'sec' }, 'Privacy'),
+      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Screen lock'), h('div', { class: 'muted' }, 'Lock with a PIN when the app is minimised or closed. Chat passwords are encrypted with it while locked.')),
+        h('button', { class: 'switch' + (lockOn ? ' on' : ''), role: 'switch', 'aria-checked': String(lockOn), onclick: async () => {
+          if (!lockOn) { if (await lockSetup()) render(); return; }
+          const k = await verifyPin('Enter PIN to turn off');
+          if (k) { toast('Turning off…'); await lock.unsealAllBlobs(k).catch(() => {}); await lock.clearPin(); lockOn = false; lockKey = null; syncLockBtn(); toast('Screen lock off'); render(); }
+        } }, h('i', {}))),
+      lockOn && h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, 'Change PIN'), h('button', { class: 'btn ghost', onclick: async () => {
+        const old = await verifyPin('Enter current PIN'); if (!old) return; const pin = await askNewPin('New PIN'); if (!pin) return;
+        toast('Changing PIN…'); await lock.unsealAllBlobs(old).catch(() => {}); lockKey = await lock.setPin(pin); lock.enableBlobReads(lockKey); toast('PIN changed'); } }, 'Change')),
       rtc.supported && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Direct transfer (P2P)'), h('div', { class: 'muted' }, 'Photos, videos and files go straight device-to-device when both of you are online, without a prompt. Turn off to send only on request via the attach menu.')),
         h('button', { class: 'switch' + (s.p2pAuto !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.p2pAuto !== false), onclick: async () => { s.p2pAuto = s.p2pAuto === false; await saveSettings(); render(); } }, h('i', {}))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Private keyboard'), h('div', { class: 'muted' }, 'Built-in on-screen keyboard. The system keyboard never sees what you type.')),
@@ -2342,6 +2355,16 @@ function applyStatus(reconnect) {
   if (reconnect && S.ws) { const old = S.ws; S.ws = null; connectWS(); try { old.close(); } catch {} }
   if (mx.account()) mx.setPresence(myStatus() === 'invisible' ? 'offline' : myStatus() === 'busy' ? 'unavailable' : 'online').catch(() => {});
 }
+async function openBlocked() {
+  const body = h('div', {}, h('p', { class: 'muted' }, 'Loading…'));
+  const sh = openSheet('Blocked users', body, { center: true });
+  const draw = () => body.replaceChildren(...(mxIgnored.size
+    ? [...mxIgnored].map((u) => h('div', { class: 'list-row' }, h('div', { class: 'uname', style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, u),
+        h('button', { class: 'btn ghost', onclick: async () => { const next = new Set(mxIgnored); next.delete(u); try { await mx.setIgnored([...next]); mxIgnored = next; toast('Unblocked'); draw(); } catch { toast('Could not unblock'); } } }, 'Unblock')))
+    : [h('p', { class: 'muted' }, 'You have not blocked anyone.')]));
+  try { mxIgnored = new Set(await mx.ignored()); } catch {}
+  draw();
+}
 function openStatus() {
   const sh = openSheet('Status', h('div', {}, ['auto', 'busy', 'invisible'].map((k) =>
     h('button', { type: 'button', class: 'btn ' + (myStatus() === k ? '' : 'ghost'), style: { width: '100%', marginBottom: '8px', textAlign: 'left' }, onclick: async () => { S.settings.status = k; await saveSettings(); applyStatus(true); sh.close(); toast('Status: ' + STATUS_INFO[k][0]); } },
@@ -2354,6 +2377,7 @@ function sideMenu(e) {
     [ic.qr, 'Share profile', openShareProfile],
     [ic.qr, 'Scan QR', openScanQr],
     mx.account() && [ic.lock, 'Sessions', openSessions],
+    mx.account() && [ic.block, 'Blocked users', openBlocked],
     [ic.help, 'About', openAbout],
     [ic.gear, 'Settings', openSettings]]);
 }
@@ -2488,6 +2512,7 @@ function wireSwipe(chat) {
       else { ok = false; return; }
       if (mode !== 'back') { w = panel.offsetWidth || 340; panel.style.transition = 'none'; }
     }
+    if (mode && e.cancelable) e.preventDefault();
     if (mode === 'back') {
       const tx = Math.max(0, Math.min(w, dx));
       chat.style.transform = `translateX(${tx}px)`; sideEl.style.opacity = String(tx / w);
@@ -2497,7 +2522,7 @@ function wireSwipe(chat) {
     const tx = mode === 'open' ? Math.max(0, Math.min(w, w + dx)) : Math.max(0, Math.min(w, dx));
     panel.style.transform = `translateX(${tx}px)`;
     if (now > lastT) { vel = 0.4 * vel + 0.6 * ((t.clientX - last) / (now - lastT)); last = t.clientX; lastT = now; }
-  }, { passive: true });
+  }, { passive: false });
   const end = (e) => {
     if (!ok || !mode) { ok = false; return; }
     ok = false;
@@ -2619,11 +2644,19 @@ async function mxDeleteChat(conv) {
 // ======================================================= menstrual calendar
 let periods = null; // ISO dates marked as period days (device only)
 async function loadPeriods() { if (!periods) periods = (await db.kvGet('periods')) || []; return periods; }
+function syncLockBtn() {
+  if (!sideEl) return;
+  let b = sideEl.querySelector('.lock-fab');
+  if (!(lockOn && isDesktop())) { b && b.remove(); return; }
+  if (!b) { b = h('button', { class: 'cycle-fab lock-fab', type: 'button', 'aria-label': 'Lock', title: 'Lock now', html: ic.lock, onclick: () => lockNow(true) }); sideEl.append(b); }
+  b.classList.toggle('stack', !!sideEl.querySelector('.cycle-fab:not(.lock-fab)'));
+}
 function syncCycleBtn() {
   if (!sideEl) return;
   let b = sideEl.querySelector('.cycle-fab');
-  if (!(S.settings.cycle && S.settings.hidden)) { b && b.remove(); return; }
+  if (!(S.settings.cycle && S.settings.hidden)) { b && b.remove(); syncLockBtn(); return; }
   if (!b) { b = h('button', { class: 'cycle-fab', type: 'button', 'aria-label': 'Menstrual calendar', onclick: openCycle }, '🩸'); sideEl.append(b); }
+  syncLockBtn();
 }
 // Keep the emoji at the end of the display name in step with the calendar (Intersect profile and Matrix profile).
 async function syncCycleName(force = false, loud = false) {
@@ -2642,11 +2675,20 @@ async function syncCycleName(force = false, loud = false) {
   }
   const acc = mx.account();
   if (acc) {
+    // Matrix: the global profile name stays as it is; the emoji only goes into your per-room name (m.room.member) in each chat.
     try {
       const prof = await mx.myProfile();
-      const cur = prof && typeof prof.displayname === 'string' ? prof.displayname : null;
-      if (cur !== null) { const want = withEm(cur); if (want !== cur) { await mx.setDisplayName(want); changed = true; if (S.me.matrixOnly) { S.me.displayName = want; renderSidebar(); } } }
-      else failed = 'Matrix profile unavailable';
+      const base = String((prof && prof.displayname) || '').replace(cy.EMOJI_RE, '').trim() || acc.userId.slice(1).split(':')[0];
+      const want = withEm(base);
+      if (S.me.matrixOnly && S.me.displayName !== want) { S.me.displayName = want; renderSidebar(); }
+      const cache = (await db.kvGet('mxRoomNames')) || {};
+      let hit = 0;
+      for (const roomId of Object.keys(mxRooms)) {
+        if (cache[roomId] === want || (cache[roomId] === undefined && !em)) continue;   // nothing to change
+        try { await mx.setRoomName(roomId, want); cache[roomId] = want; changed = true; if (++hit % 4 === 0) await new Promise((r) => setTimeout(r, 400)); }
+        catch (e) { failed = 'Matrix ' + ((e && (e.code || e.status || e.message)) || 'error'); if (e && e.status === 429) break; }
+      }
+      await db.kvSet('mxRoomNames', cache);
     } catch (e) { failed = 'Matrix ' + ((e && (e.code || e.status || e.message)) || 'error'); }
   }
   if (loud) { if (failed) toast(`Could not update your name (${failed})`, 4000); else if (changed) toast('Name updated'); }
@@ -2709,6 +2751,104 @@ function fadeWire(bubble, rec) {
   if (fadeIO) fadeIO.observe(bubble); else bubble._fadeStart();
 }
 
+
+// ======================================================= screen lock
+let lockKey = null, lockOn = false, lockSeal = Promise.resolve();
+const lockOpen = () => !!document.querySelector('.lockscr');
+// Number pad. check(pin) -> {ok, value?, msg?}. The pad never shows how many digits were typed; the user confirms with ✓ / Enter.
+function pinPad({ title, sub = '', cancellable = false, check }) {
+  return new Promise((resolve) => {
+    let pin = '', fails = 0, until = 0, busy = false;
+    const msg = h('div', { class: 'lk-msg' }, sub);
+    const ind = h('div', { class: 'lk-dots' });
+    const paint = () => { while (ind.children.length < pin.length) ind.append(h('i')); while (ind.children.length > pin.length) ind.lastChild.remove(); };
+    const press = (d) => { if (busy || Date.now() < until || pin.length >= 10) return; pin += d; paint(); navigator.vibrate && navigator.vibrate(8); };
+    const back = () => { if (busy) return; pin = pin.slice(0, -1); paint(); };
+    const shake = (text) => { msg.textContent = text; msg.classList.add('err'); pad.classList.remove('shake'); void pad.offsetWidth; pad.classList.add('shake'); navigator.vibrate && navigator.vibrate([40, 40, 40]); setTimeout(() => msg.classList.remove('err'), 1200); };
+    const submit = async () => {
+      if (busy || !pin) return;
+      if (Date.now() < until) return shake(`Wait ${Math.ceil((until - Date.now()) / 1000)}s`);
+      busy = true; ind.classList.add('work');
+      const r = await check(pin).catch(() => ({ ok: false, msg: 'Error' }));
+      ind.classList.remove('work'); busy = false;
+      if (r.ok) { finish(r.value); return; }
+      pin = ''; paint();
+      if (r.soft) { msg.textContent = r.msg || ''; return; }
+      fails++;
+      if (fails >= 5) { until = Date.now() + 30000; fails = 0; const tick = () => { const left = Math.ceil((until - Date.now()) / 1000); if (left > 0) { msg.textContent = `Too many attempts · wait ${left}s`; setTimeout(tick, 500); } else msg.textContent = sub; }; shake('Too many attempts'); setTimeout(tick, 1200); }
+      else shake(r.msg || 'Wrong PIN');
+    };
+    const finish = (value) => {
+      document.removeEventListener('keydown', onKey, true);
+      el.classList.add('out'); root.classList.add('unlocking');
+      setTimeout(() => { el.remove(); root.classList.remove('unlocking'); }, 650);
+      resolve(value === undefined ? true : value);
+    };
+    const cancel = () => { document.removeEventListener('keydown', onKey, true); el.classList.add('out'); setTimeout(() => el.remove(), 300); resolve(null); };
+    const onKey = (e) => {
+      if (/^[0-9]$/.test(e.key)) press(e.key); else if (e.key === 'Backspace') back(); else if (e.key === 'Enter') submit(); else if (e.key === 'Escape' && cancellable) cancel(); else return;
+      e.preventDefault(); e.stopPropagation();
+    };
+    const key = (label, fn, cls = '') => h('button', { type: 'button', class: 'lk-key ' + cls, onpointerdown: (e) => { e.preventDefault(); fn(); const r = h('span', { class: 'lk-rip' }); e.currentTarget.append(r); setTimeout(() => r.remove(), 600); } }, label);
+    const pad = h('div', { class: 'lk-pad' },
+      ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => key(String(n), () => press(String(n)))),
+      key('', back, 'fn'), key('0', () => press('0')), key('', submit, 'fn ok'));
+    pad.children[9].innerHTML = '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5H9l-6 7 6 7h12z"/><path d="M12 9.5l5 5M17 9.5l-5 5"/></svg>';
+    pad.children[11].innerHTML = '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+    const el = h('div', { class: 'lockscr' },
+      cancellable && h('button', { class: 'lk-cancel', type: 'button', onclick: cancel }, 'Cancel'),
+      h('div', { class: 'lk-top' }, h('div', { class: 'lk-lock', html: ic.lock }), h('div', { class: 'lk-title' }, title), msg, ind), pad);
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(el);
+  });
+}
+const PIN_OK = (p) => /^\d{4,10}$/.test(p);
+async function askNewPin(title = 'New PIN') {
+  let first = null;
+  return pinPad({ title, sub: '4 to 10 digits, then press ✓', cancellable: true, check: async (pin) => {
+    if (!PIN_OK(pin)) return { ok: false, msg: 'Use 4 to 10 digits' };
+    if (first === null) { first = pin; document.querySelector('.lockscr .lk-title').textContent = 'Repeat PIN'; document.querySelector('.lockscr .lk-msg').textContent = 'Enter it once more'; return { ok: false, soft: true, msg: 'Enter it once more' }; }
+    return pin === first ? { ok: true, value: pin } : (first = null, document.querySelector('.lockscr .lk-title').textContent = title, { ok: false, msg: 'PINs did not match' });
+  } });
+}
+const verifyPin = (title = 'Enter PIN') => pinPad({ title, cancellable: true, check: async (pin) => { const k = await lock.checkPin(pin); return k ? { ok: true, value: k } : { ok: false, msg: 'Wrong PIN' }; } });
+async function unlockScreen() {
+  const k = await pinPad({ title: 'Enter PIN', check: async (pin) => { const k = await lock.checkPin(pin); return k ? { ok: true, value: k } : { ok: false, msg: 'Wrong PIN' }; } });
+  lockKey = k;
+  try { await lockSeal; await lock.openKeys(k); } catch {}
+  if (S.me) { location.reload(); return; }   // the app was torn down while locked: start it again with the restored login
+  S.locked = false;
+}
+async function refreshKeyCache() { keyCache.clear(); try { for (const u of S.users || []) if (await db.keyGet(u.username)) keyCache.add(u.username); } catch {} }
+function lockResume() {
+  if (S.me && getCreds()) { connectWS(); pullInbox(); flushOutbox(); }
+  if (mx.account() && !mx.isRunning()) mx.start(mxOnSync, (st) => { mxState = st; });
+  if (S.conv) { try { renderChat(); } catch {} }
+  renderSidebar();
+}
+// Called when the app is minimised / closed
+// On a PC (mouse + large window) nothing locks automatically; the lock button in the chat list does it.
+const isDesktop = () => matchMedia('(hover: hover) and (pointer: fine)').matches && innerWidth > 820;
+function lockNow(manual = false) {
+  if (!lockOn || !lockKey || S.locked || lockOpen() || (rtc.active && rtc.active() && !manual)) return;
+  if (!manual && (isDesktop() || Date.now() < (window.__pickUntil || 0))) return;   // PC, or a file picker / camera sheet is open
+  S.locked = true; const k = lockKey;
+  try { const w = S.ws; S.ws = null; w && w.close(); } catch {}
+  try { mx.stop(); } catch {}
+  stopMedia();
+  root.replaceChildren();   // nothing of the chat stays on screen or in memory
+  lockSeal = lock.sealKeys(k).catch(() => {}).then(() => { try { mx.stop(); } catch {} location.reload(); });
+  unlockScreen();
+}
+{ const click = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { if (this.type === 'file') window.__pickUntil = Date.now() + 90000; return click.call(this); }; }
+async function lockSetup() {   // toggle on
+  const pin = await askNewPin(); if (!pin) return false;
+  lockKey = await lock.setPin(pin); lockOn = true; lock.enableBlobReads(lockKey); syncLockBtn();
+  const n = await lock.unprotectable();
+  toast(n ? `Screen lock on. ${n} older chat key${n > 1 ? 's' : ''} cannot be locked until you enter that chat password again.` : 'Screen lock on', n ? 6000 : 2500);
+  return true;
+}
+
 // ======================================================= polls
 function applyVote(r, sender, ids) {
   const ok = new Set(r.opts.map((o) => o.id));
@@ -2748,7 +2888,7 @@ function openPollSheet() {
 }
 
 // ======================================================= about / Matrix sessions / Matrix rooms
-const APP_VERSION = '34';
+const APP_VERSION = '38';
 function openAbout() {
   openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
     h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });

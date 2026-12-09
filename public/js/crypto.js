@@ -1,6 +1,6 @@
 // Client-side crypto. The password never leaves the device and is never stored.
 //
-//   password --PBKDF2(salt "enc")--> AES-256-GCM key   (stored only as a NON-extractable CryptoKey)
+//   password --PBKDF2(salt "enc")--> AES-256-GCM key   (stored as an AES CryptoKey; extractable only so the screen lock can encrypt it with the PIN while the app is locked)
 //   password --PBKDF2(salt "auth")-> authToken (hex)   (sent to the server; server stores sha256(authToken))
 //
 // The two derivations use different salts, so the authToken reveals nothing about the AES key.
@@ -21,7 +21,7 @@ async function pbkdf2(password, salt) {
 }
 
 // extractable=true is only used for the admin's per-user keys so they can be exported as an encrypted backup.
-export async function deriveKeys(username, password, { extractable = false } = {}) {
+export async function deriveKeys(username, password, { extractable = true } = {}) {
   const u = normUser(username);
   const [encBits, authBits] = await Promise.all([
     pbkdf2(password, `intersect/v1/enc/${u}`),
