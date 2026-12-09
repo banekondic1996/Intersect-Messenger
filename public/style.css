@@ -629,3 +629,4 @@ button, .btn { text-shadow: 0 0 3px #6a6a6a; }
 .bubble.callmsg { display: flex; align-items: center; gap: 8px; }
 .bubble.callmsg .cicon { display: inline-flex; opacity: .85; } .bubble.callmsg .cicon svg { width: 18px; height: 18px; }
 .bubble.callmsg.missed .txt, .bubble.callmsg.missed .cicon { color: #ff6b6b; }
+.pop button span { display: flex; align-items: center; justify-content: center; }

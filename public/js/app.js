@@ -274,6 +274,7 @@ async function startMatrixOnly() {
   await db.kvSet('cacheOwner', 'mx:' + acc.userId); await db.kvSet('mxOnly', true);
   S.me = { username: 'matrix', displayName: acc.userId, isAdmin: false, matrixOnly: true }; S.peer = null;
   S.unread = (await db.kvGet('unread')) || {}; S.nick = '';
+  mx.myProfile().then((p) => { if (p && p.displayname) { S.me.displayName = p.displayname; renderSidebar(); } }).catch(() => {});
   buildShell(); await mxStart(); renderSidebar(); flushOutbox(); syncCycleBtn(); syncCycleName();
   applyRetention(); setInterval(applyRetention, 3600000);
   checkShare();
@@ -1646,7 +1647,7 @@ function openSettings() {
   const sh = openSheet('Settings', body);
   const render = () => {
     const s = S.settings;
-    const nameIn = h('input', { class: 'input', value: S.me.displayName || '', placeholder: 'Display name' });
+    const nameIn = h('input', { class: 'input', value: String(S.me.displayName || '').replace(cy.EMOJI_RE, ''), placeholder: S.me.matrixOnly ? 'Name' : 'Display name' });
     const nickIn = h('input', { class: 'input', value: S.nick || '', placeholder: 'Nickname', maxlength: 24 });
     const av = h('div', { style: { position: 'relative', cursor: 'pointer' }, onclick: () => {
       const i = h('input', { type: 'file', accept: 'image/*', style: { display: 'none' } });
@@ -1655,14 +1656,17 @@ function openSettings() {
     } }, avatarEl(S.me, 72));
     body.replaceChildren(...[
       h('div', { class: 'sec' }, 'Profile'),
-      S.me.matrixOnly ? h('div', { class: 'list-row' }, h('div', {}, h('div', { class: 'muted' }, 'Matrix account'), h('div', { class: 'uname' }, S.me.displayName))) : isRoom(S.me.username) ? h('div', {},
+      S.me.matrixOnly ? h('div', {},
+        h('div', { class: 'field' }, nameIn),
+        h('div', { class: 'muted', style: { marginTop: '6px' } }, (mx.account() || {}).userId + ' · visible to the people you chat with'),
+        h('button', { class: 'btn ghost', style: { marginTop: '10px' }, onclick: async () => { const n = nameIn.value.trim().slice(0, 34); if (!n) return toast('Enter a name'); try { await mx.setDisplayName(n); S.me.displayName = n; await syncCycleName(true, true); toast('Saved'); renderSidebar(); } catch { toast('Could not save'); } } }, 'Save name')) : isRoom(S.me.username) ? h('div', {},
         h('div', { class: 'muted' }, 'Shown next to your messages in the guest room'),
         h('div', { class: 'row-flex', style: { marginTop: '8px' } }, nickIn, h('button', { class: 'btn ghost', onclick: async () => { const n = nickIn.value.trim().slice(0, 24); if (n.length < 2) return toast('Nickname is too short'); S.nick = n; await db.kvSet('nick', n); toast('Saved'); } }, 'Save'))) : null,
       ...(isRoom(S.me.username) || S.me.matrixOnly ? [] : [
       h('div', { class: 'row-flex' }, av, h('div', { style: { flex: 1 } }, nameIn, h('div', { class: 'muted', style: { marginTop: '6px' } }, 'Tap the photo to change it. Name and photo are visible to the other side.'))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { class: 'muted' }, 'Username (used to log in)'), h('div', { class: 'uname' }, S.me.username)),
         h('button', { class: 'btn ghost', onclick: () => navigator.clipboard.writeText(S.me.username).then(() => toast('Copied')).catch(() => {}) }, 'Copy')),
-      h('button', { class: 'btn ghost', style: { marginTop: '10px' }, onclick: async () => { try { await api.saveProfile({ displayName: nameIn.value }); S.me.displayName = nameIn.value.trim() || S.me.username; toast('Saved'); S.me.isAdmin ? renderSidebar() : renderHead(S.conv); } catch { toast('Could not save'); } } }, 'Save name')
+      h('button', { class: 'btn ghost', style: { marginTop: '10px' }, onclick: async () => { try { await api.saveProfile({ displayName: nameIn.value }); S.me.displayName = nameIn.value.trim() || S.me.username; syncCycleName(true); toast('Saved'); S.me.isAdmin ? renderSidebar() : renderHead(S.conv); } catch { toast('Could not save'); } } }, 'Save name')
       ]),
 
       h('div', { class: 'sec' }, 'Appearance'),
@@ -2629,29 +2633,37 @@ async function syncCycleName(force = false, loud = false) {
   const st = on ? cy.stateFor(cy.model(periods), cy.todayN()) : null;
   const em = st && st.emoji ? st.emoji : '';
   const withEm = (name) => { const base = String(name || '').replace(cy.EMOJI_RE, '').trim().slice(0, 34); return em ? `${base} ${em}` : base; };
-  let failed = false;
+  let failed = null, changed = false;
   if (!S.me.matrixOnly && getCreds()) {
     try {
       const want = withEm(S.me.displayName);
-      if (want !== S.me.displayName) { await api.saveProfile({ displayName: want }); S.me.displayName = want; renderSidebar(); }
-    } catch { failed = true; }
+      if (want !== S.me.displayName) { await api.saveProfile({ displayName: want }); S.me.displayName = want; changed = true; renderSidebar(); }
+    } catch (e) { failed = 'Intersect ' + ((e && (e.status || e.message)) || 'error'); }
   }
   const acc = mx.account();
   if (acc) {
     try {
       const prof = await mx.myProfile();
       const cur = prof && typeof prof.displayname === 'string' ? prof.displayname : null;
-      if (cur !== null) { const want = withEm(cur); if (want !== cur) { await mx.setDisplayName(want); if (S.me.matrixOnly) { S.me.displayName = want; renderSidebar(); } } }
-      else failed = true;
-    } catch { failed = true; }
+      if (cur !== null) { const want = withEm(cur); if (want !== cur) { await mx.setDisplayName(want); changed = true; if (S.me.matrixOnly) { S.me.displayName = want; renderSidebar(); } } }
+      else failed = 'Matrix profile unavailable';
+    } catch (e) { failed = 'Matrix ' + ((e && (e.code || e.status || e.message)) || 'error'); }
   }
-  if (failed && loud) toast('Could not update your name');
+  if (loud) { if (failed) toast(`Could not update your name (${failed})`, 4000); else if (changed) toast('Name updated'); }
+}
+// The shared name is updated once, when the calendar is closed (one request instead of one per tap).
+let cyBusy = false, cyAgain = false, cyDirty = false;
+function scheduleCycleName() { setTimeout(runCycleName, 0); }
+async function runCycleName() {
+  if (cyBusy) { cyAgain = true; return; }
+  cyBusy = true;
+  try { await syncCycleName(true, true); } finally { cyBusy = false; if (cyAgain) { cyAgain = false; scheduleCycleName(); } }
 }
 async function openCycle() {
   await loadPeriods();
   let view = new Date(); view = new Date(view.getFullYear(), view.getMonth(), 1);
   const title = h('div', { class: 'cy-title' }), grid = h('div', { class: 'cy-grid' }), status = h('div', { class: 'cy-status' });
-  const persist = async () => { await db.kvSet('periods', periods); await syncCycleName(true, true); };
+  const persist = async () => { await db.kvSet('periods', periods); cyDirty = true; };
   const draw = () => {
     const m = cy.model(periods), today = cy.todayN();
     title.textContent = view.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
@@ -2676,7 +2688,7 @@ async function openCycle() {
     h('div', { class: 'cy-nav' }, h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Previous month', onclick: () => nav(-1) }, '‹'), title, h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Next month', onclick: () => nav(1) }, '›')),
     grid, status,
     h('div', { class: 'cy-legend' }, [['mens', 'Menstruation'], ['fol', 'Follicular'], ['ovu', 'Ovulation'], ['lut', 'Luteal']].map(([c, l]) => h('span', {}, h('i', { class: c }), l))),
-    h('p', { class: 'muted', style: { fontSize: '12px' } }, 'Tap a date to add or remove a period day. Lighter colours are predictions. Stored only on this device.')), { center: true });
+    h('p', { class: 'muted', style: { fontSize: '12px' } }, 'Tap a date to add or remove a period day. Lighter colours are predictions. Stored only on this device.')), { center: true, onClose: () => { if (cyDirty) { cyDirty = false; runCycleName(); } } });
   draw();
 }
 
@@ -2736,7 +2748,7 @@ function openPollSheet() {
 }
 
 // ======================================================= about / Matrix sessions / Matrix rooms
-const APP_VERSION = '32';
+const APP_VERSION = '34';
 function openAbout() {
   openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
     h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });
