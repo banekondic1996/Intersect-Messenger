@@ -40,10 +40,19 @@ let textAsImage = false;
 
 // ======================================================= settings / theme
 const pitchLabel = (v) => { v = Number(v) || 0; return 'Microphone pitch: ' + (v > 0 ? '+' : '') + v.toFixed(2) + (Math.abs(v) < 0.02 ? ' (off)' : ` (≈ ${v > 0 ? '+' : ''}${(12 * Math.log2(1 + v)).toFixed(1)} semitones)`); };
+// colour pickers fire continuously while dragging; apply at most once per second (and once more when it settles)
+let slowT = 0, slowLast = 0;
+function slowApply() {
+  const now = Date.now(), wait = 1000 - (now - slowLast);
+  if (wait <= 0) { slowLast = now; applySettings(); return; }
+  clearTimeout(slowT); slowT = setTimeout(() => { slowLast = Date.now(); applySettings(); }, wait);
+}
 function applySettings() {
   const s = S.settings;
   const de = document.documentElement;
   de.dataset.theme = s.theme;
+  const z = Math.min(2.5, Math.max(.5, Number(s.uiScale) || 1));
+  if (z === 1) { de.removeAttribute('data-zoom'); de.style.removeProperty('--ui-zoom'); } else { de.dataset.zoom = '1'; de.style.setProperty('--ui-zoom', String(z)); }
   de.style.setProperty('--accent', s.accent);
   de.style.setProperty('--accent-rgb', hexToRgb(s.accent));
   de.style.setProperty('--bg-custom', s.bgColor);
@@ -278,7 +287,7 @@ async function startMatrixOnly() {
   await db.kvSet('cacheOwner', 'mx:' + acc.userId); await db.kvSet('mxOnly', true);
   S.me = { username: 'matrix', displayName: acc.userId, isAdmin: false, matrixOnly: true }; S.peer = null;
   S.unread = (await db.kvGet('unread')) || {}; S.nick = '';
-  mx.myProfile().then((p) => { if (p && p.displayname) { S.me.displayName = p.displayname; renderSidebar(); } }).catch(() => {});
+  mx.myProfile().then(async (p) => { if (p && p.displayname) S.me.displayName = p.displayname; if (p && p.avatar_url) S.me.avatar = await mxLoadOwnAvatar(p.avatar_url); renderSidebar(); }).catch(() => {});
   buildShell(); await mxStart(); renderSidebar(); flushOutbox(); syncCycleBtn(); syncCycleName();
   applyRetention(); setInterval(applyRetention, 3600000);
   checkShare();
@@ -319,7 +328,7 @@ function viewAvatar(p) {
   document.body.append(lb);
 }
 function profileOf(conv) {
-  if (isMx(conv)) { const r = mxRooms[mxRoomOf(conv)]; return { username: conv, displayName: (r && r.name) || 'Matrix chat', avatar: null }; }
+  if (isMx(conv)) { const r = mxRooms[mxRoomOf(conv)]; return { username: conv, displayName: (r && r.name) || 'Matrix chat', avatar: mxAvOf(r) }; }
   if (S.me.isAdmin) return S.users.find((u) => u.username === conv) || { username: conv, displayName: conv };
   return S.peer || { username: 'owner', displayName: 'Owner' };
 }
@@ -346,7 +355,7 @@ function buildShell() {
   composerEl = buildComposer();
   const chat = h('main', { class: 'chat' }, headEl, V.msgsEl, composerEl.wrap);
   appEl.append(chat);
-  wireSwipe(chat);
+  wireSwipe(chat); wireDrop(chat);
   root.replaceChildren(appEl);
   renderSidebar(); renderHead(null); V.msgsEl.replaceChildren(h('div', { class: 'nochat' }, 'Select a conversation'));
 }
@@ -374,10 +383,10 @@ function previewOf(r) {
 }
 let sideTimer;
 function sideItems() {
-  const rooms0 = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat' }));
+  const rooms0 = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
   if (S.me.isAdmin) return [...S.users, ...rooms0];
   const owner = { username: S.me.username, displayName: (S.peer && S.peer.displayName) || 'Owner', avatar: S.peer && S.peer.avatar };
-  const rooms = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat' }));
+  const rooms = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
   return S.settings.hideOwner || S.me.matrixOnly ? rooms : [owner, ...rooms];
 }
 function renderSidebar() { clearTimeout(sideTimer); sideTimer = setTimeout(doRenderSidebar, 40); }
@@ -1655,13 +1664,13 @@ function openSettings() {
     const nickIn = h('input', { class: 'input', value: S.nick || '', placeholder: 'Nickname', maxlength: 24 });
     const av = h('div', { style: { position: 'relative', cursor: 'pointer' }, onclick: () => {
       const i = h('input', { type: 'file', accept: 'image/*', style: { display: 'none' } });
-      i.onchange = async () => { try { const a = await makeAvatar(i.files[0]); await api.saveProfile({ avatar: a }); S.me.avatar = a; toast('Photo updated'); render(); S.me.isAdmin ? renderSidebar() : renderHead(S.conv); } catch { toast('Could not set photo'); } i.remove(); };
+      i.onchange = async () => { try { const a = await makeAvatar(i.files[0]); if (!S.me.matrixOnly) await api.saveProfile({ avatar: a }); if (mx.account()) await mxSetAvatar(a); S.me.avatar = a; toast('Photo updated'); render(); S.me.isAdmin ? renderSidebar() : renderHead(S.conv); } catch { toast('Could not set photo'); } i.remove(); };
       document.body.append(i); i.click();
     } }, avatarEl(S.me, 72));
     body.replaceChildren(...[
       h('div', { class: 'sec' }, 'Name'),
       S.me.matrixOnly ? h('div', {},
-        h('div', { class: 'field' }, nameIn),
+        h('div', { class: 'row-flex' }, av, h('div', { style: { flex: 1 } }, nameIn, h('div', { class: 'muted', style: { marginTop: '6px' } }, 'Tap the photo to change it.'))),
         h('div', { class: 'muted', style: { marginTop: '6px' } }, (mx.account() || {}).userId + ' · visible to the people you chat with'),
         h('button', { class: 'btn ghost', style: { marginTop: '10px' }, onclick: async () => { const n = nameIn.value.trim().slice(0, 34); if (!n) return toast('Enter a name'); try { const base = n.replace(cy.EMOJI_RE, '').trim() || n; await mx.setDisplayName(base); await db.kvSet('mxRoomNames', {}); S.me.displayName = base; await syncCycleName(true, true); toast('Saved'); renderSidebar(); render(); } catch { toast('Could not save'); } } }, 'Save name')) : isRoom(S.me.username) ? h('div', {},
         h('div', { class: 'muted' }, 'Shown next to your messages in the guest room'),
@@ -1677,9 +1686,14 @@ function openSettings() {
       h('div', { class: 'seg' }, [['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => h('button', { class: s.theme === v ? 'on' : '', onclick: async () => { s.theme = v; await saveSettings(); render(); } }, l))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Glass effects'), h('div', { class: 'muted' }, 'Blur and transparency. Looks nicer, but is heavy on some phones.')),
         h('button', { class: 'switch' + (s.glass ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.glass), onclick: async () => { s.glass = !s.glass; await saveSettings(); render(); } }, h('i', {}))),
+      h('div', { class: 'sec' }, 'UI scale'),
+      h('div', { class: 'muted' }, 'Size of the whole interface: ' + Math.round((Number(s.uiScale) || 1) * 100) + '%'),
+      h('input', { type: 'range', class: 'range', min: 50, max: 250, step: 5, value: Math.round((Number(s.uiScale) || 1) * 100), 'aria-label': 'UI scale',
+        oninput: (e) => { e.target.previousSibling.textContent = 'Size of the whole interface: ' + e.target.value + '%'; },
+        onchange: async (e) => { s.uiScale = Number(e.target.value) / 100; await saveSettings(); } }),
       h('div', { class: 'sec' }, 'Accent color'),
       h('div', { class: 'swatches' }, ACCENTS.map((c) => h('button', { class: 'sw' + (s.accent === c ? ' on' : ''), style: { background: c }, 'aria-label': c, onclick: async () => { s.accent = c; await saveSettings(); render(); } })),
-        h('input', { class: 'sw-color', type: 'color', value: s.accent, 'aria-label': 'Custom color', oninput: (e) => { s.accent = e.target.value; applySettings(); }, onchange: async () => { await saveSettings(); render(); } })),
+        h('input', { class: 'sw-color', type: 'color', value: s.accent, 'aria-label': 'Custom color', oninput: (e) => { s.accent = e.target.value; slowApply(); }, onchange: async () => { clearTimeout(slowT); applySettings(); await saveSettings(); render(); } })),
       h('div', { class: 'sec' }, 'Background'),
       h('div', { class: 'bgs' }, BGS.map(([v, l]) => h('button', { class: s.bg === v ? 'on' : '', onclick: async () => {
         if (v === 'image') {
@@ -1689,7 +1703,7 @@ function openSettings() {
         }
         s.bg = v; await saveSettings(); render();
       } }, h('div', { class: 'thumb' }, v === 'solid' ? h('div', { class: 'pat thumb', style: { background: s.bgColor } }) : h('div', { class: 'pat thumb', 'data-p': v === 'image' ? 'none' : v, style: v === 'aurora' ? { background: `linear-gradient(135deg, rgba(${hexToRgb(s.accent)},.7), rgba(190,90,255,.6), rgba(40,200,220,.5))` } : v === 'image' ? { background: 'linear-gradient(135deg,#556,#889)' } : {} })), h('span', {}, l)))),
-      s.bg === 'solid' && h('div', { class: 'row-flex', style: { marginTop: '10px' } }, h('span', { class: 'muted' }, 'Background color'), h('input', { class: 'sw-color', type: 'color', value: s.bgColor, oninput: (e) => { s.bgColor = e.target.value; applySettings(); }, onchange: saveSettings })),
+      s.bg === 'solid' && h('div', { class: 'row-flex', style: { marginTop: '10px' } }, h('span', { class: 'muted' }, 'Background color'), h('input', { class: 'sw-color', type: 'color', value: s.bgColor, oninput: (e) => { s.bgColor = e.target.value; slowApply(); }, onchange: () => { clearTimeout(slowT); applySettings(); saveSettings(); } })),
 
       h('div', { class: 'sec' }, 'Notifications'),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Message sound'), h('div', { class: 'muted' }, 'Short sound for new messages while the app is open.')),
@@ -2048,6 +2062,7 @@ async function mxStart() {
   mxRooms = (await db.kvGet('mxrooms')) || {}; mxInvites = (await db.kvGet('mxinvites')) || {};
   if (!(await mx.init())) return;
   mxMutes = (await db.kvGet('mxmutes')) || {};
+  mxAvInit();
   mx.ignored().then((l) => { mxIgnored = new Set(l); }).catch(() => {}); applyStatus(false);
   if (!mx.isRunning()) mx.start(mxOnSync, (st) => { mxState = st; if (st === 'auth') { toast('Matrix session expired. Log in again in Settings.', 5000); } });
 }
@@ -2061,10 +2076,34 @@ async function mxResolve(roomId) {
     const me = mx.account().userId, j = await mx.members(roomId);
     const others = Object.keys(j).filter((u) => u !== me);
     r.group = others.length > 1;
+    if (others.length === 1) mxSetRoomAv(r, j[others[0]] && j[others[0]].avatar_url);
     if (others.length === 1 && !r.peer) { r.peer = others[0]; r.name = (j[others[0]] && j[others[0]].display_name) || others[0]; }
     else if (others.length > 1 && !r.name) r.name = others.map((u) => (j[u] && j[u].display_name) || u.split(':')[0].replace(/^@/, '')).slice(0, 3).join(', ');
   } catch {}
+  if (r.group) mx.roomAvatar(roomId).then((u) => mxSetRoomAv(r, u));
   if (!r.name) r.name = r.peer || 'Matrix chat';
+}
+// Matrix avatars: mxc -> data URL (media needs auth on matrix.org, so <img src> can't point at it directly)
+const mxAvCache = {};
+let mxAvLoaded = false;
+function mxSetRoomAv(r, mxc) {
+  if (!mxc || !/^mxc:\/\//.test(mxc)) { if (r.avMxc) { r.avMxc = null; renderSidebar(); if (V.conv === MX + r.id) renderHead(MX + r.id); } return; }
+  r.avMxc = mxc;
+  if (mxAvCache[mxc]) return;
+  mxAvCache[mxc] = 'pending';
+  mxLoadOwnAvatar(mxc).then(async (d) => {
+    if (!d) { delete mxAvCache[mxc]; return; }
+    mxAvCache[mxc] = d;
+    const store = (await db.kvGet('mxav')) || {}; store[mxc] = d; await db.kvSet('mxav', store);
+    renderSidebar(); if (V.conv === MX + r.id) renderHead(MX + r.id);
+  }).catch(() => { delete mxAvCache[mxc]; });
+}
+const mxAvOf = (r) => { const d = r && r.avMxc && mxAvCache[r.avMxc]; return d && d !== 'pending' ? d : null; };
+async function mxAvInit() {
+  if (mxAvLoaded) return; mxAvLoaded = true;
+  Object.assign(mxAvCache, (await db.kvGet('mxav')) || {});
+  const all = () => Object.values(mxRooms).forEach((r) => { if (r.group || r.peer) mxResolve(r.id).catch(() => {}); });
+  all(); setInterval(all, 300000);
 }
 async function mxOnSync(r, initial) {
   const rooms = r.rooms || {}, me = mx.account().userId;
@@ -2644,6 +2683,32 @@ async function mxDeleteChat(conv) {
 // ======================================================= menstrual calendar
 let periods = null; // ISO dates marked as period days (device only)
 async function loadPeriods() { if (!periods) periods = (await db.kvGet('periods')) || []; return periods; }
+// Matrix profile picture: upload to the homeserver's media repository, then point your profile at it
+async function mxSetAvatar(dataUrl) {
+  const blob = await (await fetch(dataUrl)).blob();
+  await mx.setAvatar(await mx.upload(blob, 'avatar.jpg', blob.type || 'image/jpeg'));
+  await db.kvDel('mxRoomNames');   // the server rewrites your per-chat names when the picture changes; the emoji is re-applied
+  syncCycleName(true);
+}
+async function mxLoadOwnAvatar(mxc) {
+  try { const buf = await mx.download(mxc); return await new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(new Blob([buf])); }); } catch { return null; }
+}
+// Drag files from the desktop onto a chat to send them
+const hasFiles = (e) => !!e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+document.addEventListener('dragstart', (e) => { if (e.target && e.target.closest && e.target.closest('img, video, canvas, a, .bubble, .alb')) e.preventDefault(); });   // chat media can't be dragged out (that also triggered the drop zone)
+['dragover', 'drop'].forEach((t) => document.addEventListener(t, (e) => { if (hasFiles(e)) e.preventDefault(); }));   // never let the browser open a dropped file
+function wireDrop(chat) {
+  let n = 0;
+  const zone = h('div', { class: 'dropzone' }, h('div', {}, h('div', { class: 'dz-ic', html: ic.plus }), 'Drop to send'));
+  chat.addEventListener('dragenter', (e) => { if (!hasFiles(e) || !V.conv) return; e.preventDefault(); if (++n === 1) chat.append(zone); });
+  chat.addEventListener('dragover', (e) => { if (hasFiles(e) && V.conv) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  chat.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; if (--n <= 0) { n = 0; zone.remove(); } });
+  chat.addEventListener('drop', async (e) => {
+    if (!hasFiles(e)) return; e.preventDefault(); n = 0; zone.remove();
+    const files = [...e.dataTransfer.files].filter((f) => f.size > 0 || f.type);
+    if (files.length && V.conv) await handleFiles(files);
+  });
+}
 function syncLockBtn() {
   if (!sideEl) return;
   let b = sideEl.querySelector('.lock-fab');
@@ -2888,7 +2953,7 @@ function openPollSheet() {
 }
 
 // ======================================================= about / Matrix sessions / Matrix rooms
-const APP_VERSION = '38';
+const APP_VERSION = '45';
 function openAbout() {
   openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
     h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });

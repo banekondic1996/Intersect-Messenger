@@ -77,6 +77,7 @@ export function createMatrix({ load, save }) {
   const join = (roomId) => req('POST', `/_matrix/client/v3/join/${enc(roomId)}`, {});
   const leave = (roomId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/leave`, {}).then(() => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/forget`, {}).catch(() => {}));
   const members = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/joined_members`).then((r) => r.joined || {});
+  const roomAvatar = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/state/m.room.avatar`).then((r) => r && r.url).catch(() => null);
   const profile = (userId) => req('GET', `/_matrix/client/v3/profile/${enc(userId)}`, undefined, { auth: false }).catch(() => ({}));
   // joinRule 'invite' (private_chat) or 'public' (anyone who knows the address / id can join; not listed in the directory)
   const createRoom = (name, joinRule = 'invite', alias) => req('POST', '/_matrix/client/v3/createRoom', { name, preset: joinRule === 'public' ? 'public_chat' : 'private_chat', visibility: 'private', ...(alias ? { room_alias_name: alias } : {}) }).then((r) => r.room_id);
@@ -102,6 +103,7 @@ export function createMatrix({ load, save }) {
     const cur = await req('GET', path).catch(() => ({}));
     return req('PUT', path, { ...cur, membership: 'join', displayname: name });
   };
+  const setAvatar = (mxc) => req('PUT', `/_matrix/client/v3/profile/${enc(st.userId)}/avatar_url`, { avatar_url: mxc });
   const presence = (userId) => req('GET', `/_matrix/client/v3/presence/${enc(userId)}/status`);
   const setPresence = (p) => req('PUT', `/_matrix/client/v3/presence/${enc(st.userId)}/status`, { presence: p });
   const send = (roomId, type, content, txn) => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/send/${enc(type)}/${enc(txn)}`, content).then((r) => r.event_id);
@@ -146,5 +148,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, logout, discover, createDm, join, leave, members, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
+  return { init, account, login, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }
