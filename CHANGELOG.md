@@ -57,4 +57,40 @@ Version 38:
 -The lock encrypts your whole message history and all media with the PIN. Media is decrypted only when opened.
 -No blur on the lock screen.
 -On a PC (mouse and a wide window), a lock button replaces automatic locking. It sits above the 🩸 button if that is on.
+
+ Version 39:
+-You can drag files from your computer onto a chat to send them. A "Drop to send" overlay appears while dragging.
+-Matrix users can set a profile picture in Settings by tapping the photo.
+-The Matrix settings block now matches the Intersect layout, with "Name" and the photo beside the field.\
+
+Version 40:
+-Other people's Matrix profile pictures now appear in the chat list and chat header. Group rooms show their room picture.
+-Pictures are cached on your device and encrypted with everything else when the screen lock is on.
+-Pictures refresh every 5 minutes.
+-Tapping a picture in the chat list opens a larger view.
+-Tested on a mock Matrix server only, not on matrix.org.\
+
+Version 41:
+-The scrollbar colour is now a visible grey instead of being almost invisible on the light theme.\
+
+Version 42:
+-The accent and background colour pickers now apply changes at most once per second while dragging, then once more when you let go.
+-Light mode popup buttons use a lighter text shadow.
+-With fading messages enabled, hidden photos and videos turn white in light mode and stay black in dark mode.
+-Scrollbars were made thicker.
+
+Version 43:
+-New "UI scale" option in Settings (85% to 150%).
+-The chat scrollbar is back to 8 px and the settings scrollbar is 11 px.
+-Only popup-menu buttons get the text shadow. 
+
+Version 44:
+-The UI scale setting is now a slider from 50% to 250%, in 5% steps. The percentage updates live while dragging, and the scale applies when you let go.
+-Both scrollbar thumbs sit 2 px further left. Their thickness stays the same (8 px in the chat, 11 px in settings).\
+
+Version 45:
+-Photos and videos in a chat can no longer be dragged out on PC.
+-Links and message bubbles can no longer be dragged either.
+-Dragging and dropping files from your computer into a chat works as before.
+  
 </pre>
