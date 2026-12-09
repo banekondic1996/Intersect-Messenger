@@ -36,20 +36,46 @@ function safeEqual(a, b) {
 }
 
 // ---------- auth ----------
-async function authenticate(request, env) {
+async function authenticate(request, env, login = false) {
   const u = (request.headers.get('X-User') || '').toLowerCase();
   const a = request.headers.get('X-Auth') || '';
-  return authCheck(env, u, a);
+  return authCheck(env, u, a, request.headers.get('CF-Connecting-IP') || 'x', login);
 }
-async function authCheck(env, u, a) {
+// Brute-force brake: after 2 wrong passwords for an account from one address, further attempts are refused for 10 s (HTTP 429).
+// A per-isolate memory copy answers instantly; D1 keeps the count so it also holds across isolates (checked on failures and on login).
+const LOCK_MS = 10000, lockMem = new Map();
+async function lockLeft(env, key) {
+  const m = lockMem.get(key); if (m && m > Date.now()) return m - Date.now();
+  const r = await env.DB.prepare('SELECT v FROM kv WHERE k = ?').bind('lf:' + key).first();
+  if (!r) return 0;
+  const [c, t] = String(r.v).split('|').map(Number);
+  return c >= 2 && t + LOCK_MS > Date.now() ? t + LOCK_MS - Date.now() : 0;
+}
+async function noteFail(env, key) {
+  const now = Date.now(), r = await env.DB.prepare('SELECT v FROM kv WHERE k = ?').bind('lf:' + key).first();
+  let c = 1;
+  if (r) { const [pc, pt] = String(r.v).split('|').map(Number); if (now - pt < 60000 && !(pc >= 2 && pt + LOCK_MS < now)) c = pc + 1; }
+  await env.DB.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').bind('lf:' + key, c + '|' + now).run();
+  if (c >= 2) lockMem.set(key, now + LOCK_MS);
+  return c;
+}
+async function authCheck(env, u, a, ip = 'x', login = false) {
   if (!USER_RE.test(u) || !/^[0-9a-f]{64}$/.test(a)) return { status: 401 };
+  const key = ip + ':' + u, mem = lockMem.get(key);
+  if (mem && mem > Date.now()) return { status: 429, wait: Math.ceil((mem - Date.now()) / 1000) };
   const row = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(u).first();
   if (!row) return { status: 404 };
   const vh = await sha256hex(a);
   if (!safeEqual(vh, row.verifier)) {
     const t = await env.DB.prepare('SELECT 1 FROM tokens WHERE username = ? AND verifier = ?').bind(u, vh).first(); // Google sign-in session
-    if (!t) return { status: 401 };
+    if (!t) {
+      const left = await lockLeft(env, key);
+      if (left > 0) return { status: 429, wait: Math.ceil(left / 1000) };
+      const c = await noteFail(env, key);
+      return c >= 2 ? { status: 429, wait: 10, first: true } : { status: 401 };
+    }
   }
+  if (login) { const left = await lockLeft(env, key); if (left > 0) return { status: 429, wait: Math.ceil(left / 1000) }; }
   return { user: row };
 }
 async function getAdminName(env) {
@@ -167,33 +193,7 @@ async function handleApi(request, env, ctx) {
   // Public settings the login screen needs
   if (path === '/api/config' && method === 'GET') {
     const g = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(ROOM).first();
-    return new Response(JSON.stringify({ app: 'intersect', google: env.GOOGLE_CLIENT_ID || null, guest: false }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
-  }
-
-  // Sign in with Google: verifies the ID token, creates the account on first use, returns a server-issued token.
-  if (path === '/api/auth/google' && method === 'POST') {
-    const b = await request.json().catch(() => ({}));
-    let c;
-    try { c = await verifyGoogleToken(env, b.credential); } catch (e) { return err(401, 'bad_google_token'); }
-    let gid = await env.DB.prepare('SELECT username, pw_set FROM google_ids WHERE sub = ?').bind(c.sub).first();
-    let created = false;
-    if (!gid) {
-      const display = String(c.name || [c.given_name, c.family_name].filter(Boolean).join(' ') || '').trim().slice(0, 40);
-      for (let i = 0; i < 10 && !gid; i++) {
-        const u = googleUsername(c);
-        if (u === ROOM || !USER_RE.test(u) || (await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(u).first())) continue;
-        // the account's password is a random secret nobody knows: only Google sign-in (token below) can open it until a chat password is set
-        await env.DB.batch([
-          env.DB.prepare('INSERT INTO users (username, is_admin, verifier, display_name, created_at) VALUES (?, 0, ?, ?, ?)').bind(u, await sha256hex(randHex(32)), display || u, Date.now()),
-          env.DB.prepare('INSERT INTO google_ids (sub, username, pw_set) VALUES (?, ?, 0)').bind(c.sub, u),
-        ]);
-        gid = { username: u, pw_set: 0 }; created = true;
-      }
-      if (!gid) return err(500, 'username');
-    }
-    const token = randHex(32);
-    await env.DB.prepare('INSERT INTO tokens (username, verifier, created_at) VALUES (?, ?, ?)').bind(gid.username, await sha256hex(token), Date.now()).run();
-    return json({ username: gid.username, token, pwSet: !!gid.pw_set, created });
+    return new Response(JSON.stringify({ app: 'intersect', guest: false }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
   }
 
   // One-time owner setup
@@ -211,16 +211,17 @@ async function handleApi(request, env, ctx) {
   // WebSocket (browsers cannot set headers on WS, so credentials come via query string)
   if (path === '/api/ws') {
     if (request.headers.get('Upgrade') !== 'websocket') return err(426, 'upgrade_required');
-    const a = await authCheck(env, (url.searchParams.get('u') || '').toLowerCase(), url.searchParams.get('a') || '');
+    const a = await authCheck(env, (url.searchParams.get('u') || '').toLowerCase(), url.searchParams.get('a') || '', request.headers.get('CF-Connecting-IP') || 'x');
     if (!a.user) return err(a.status, 'auth');
     const h = new Headers(request.headers);
     h.set('X-User', a.user.username);
     h.set('X-Role', a.user.is_admin ? 'admin' : 'user');
+    h.set('X-Status', ['busy', 'invisible'].includes(url.searchParams.get('st')) ? url.searchParams.get('st') : 'auto');
     return env.HUB.get(env.HUB.idFromName('hub')).fetch(new Request('https://hub/connect', { headers: h }));
   }
 
-  const auth = await authenticate(request, env);
-  if (!auth.user) return err(auth.status, auth.status === 404 ? 'no_such_user' : 'wrong_password');
+  const auth = await authenticate(request, env, path === '/api/me');
+  if (!auth.user) return auth.status === 429 ? json({ error: auth.first ? 'wrong_password' : 'locked', wait: auth.wait }, 429, { 'retry-after': String(auth.wait || 10) }) : err(auth.status, auth.status === 404 ? 'no_such_user' : 'wrong_password');
   const me = auth.user;
   const isAdmin = !!me.is_admin;
 
@@ -613,7 +614,8 @@ export class Hub {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       const me = request.headers.get('X-User') || 'x', admin = request.headers.get('X-Role') === 'admin';
-      this.state.acceptWebSocket(server, [me, admin ? 'role:admin' : 'role:user']);
+      const st = request.headers.get('X-Status');
+      this.state.acceptWebSocket(server, [me, admin ? 'role:admin' : 'role:user', ...(st === 'invisible' ? ['inv'] : st === 'busy' ? ['busy'] : [])]);
       this.presence(me, admin, true, server);
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -632,9 +634,10 @@ export class Hub {
     const tags = this.state.getTags(ws), me = tags[0], isAdmin = tags.includes('role:admin');
     if (isAdmin && typeof m.to !== 'string') return;
     const conv = isAdmin ? m.to.toLowerCase() : me;
-    const targets = isAdmin ? this.state.getWebSockets(conv) : this.state.getWebSockets('role:admin');
+    const targets = isAdmin ? this.state.getWebSockets(conv) : this.state.getWebSockets('role:admin');   // calls still reach hidden (invisible) devices
+    const seen = targets.filter((x) => !this.state.getTags(x).includes('inv'));
     const send = (sock, o) => { try { sock.send(JSON.stringify(o)); } catch {} };
-    if (m.t === 'peek') return send(ws, { t: 'presence', conv, online: targets.length > 0 });
+    if (m.t === 'peek') return send(ws, { t: 'presence', conv, online: seen.length > 0, busy: seen.some((x) => this.state.getTags(x).includes('busy')) });
     if (m.t === 'sig' && typeof m.sid === 'string' && /^[A-Za-z0-9_-]{8,48}$/.test(m.sid) && typeof m.d === 'string') {
       const out = { t: 'sig', conv, sid: m.sid, d: m.d };
       for (const t of targets) send(t, out);
@@ -644,18 +647,24 @@ export class Hub {
   // Tell the other side when someone comes online / goes offline (used to enable the call buttons).
   presence(me, admin, online, self) {
     const send = (sock, o) => { try { sock.send(JSON.stringify(o)); } catch {} };
-    if (admin) {
-      for (const u of this.state.getWebSockets('role:user')) if (u !== self) send(u, { t: 'presence', conv: this.state.getTags(u)[0], online });
-    } else {
-      const adm = this.state.getWebSockets('role:admin');
-      for (const a of adm) send(a, { t: 'presence', conv: me, online });
-      if (online && self) send(self, { t: 'presence', conv: me, online: adm.length > 0 });
+    const vis = (l) => l.filter((x) => !this.state.getTags(x).includes('inv'));
+    const tagsOf = self ? this.state.getTags(self) : [];
+    const busy = tagsOf.includes('busy');
+    if (!tagsOf.includes('inv')) {   // an invisible device never announces itself
+      if (admin) { for (const u of this.state.getWebSockets('role:user')) if (u !== self) send(u, { t: 'presence', conv: this.state.getTags(u)[0], online, busy }); }
+      else for (const a of this.state.getWebSockets('role:admin')) send(a, { t: 'presence', conv: me, online, busy });
+    }
+    if (online && self) {   // tell the connecting device who is around
+      if (admin) return;
+      const adm = vis(this.state.getWebSockets('role:admin'));
+      send(self, { t: 'presence', conv: me, online: adm.length > 0, busy: adm.some((x) => this.state.getTags(x).includes('busy')) });
     }
   }
   gone(ws) {
     try {
       const tags = this.state.getTags(ws), me = tags[0], admin = tags.includes('role:admin');
-      if (!this.state.getWebSockets(me).some((x) => x !== ws && x.readyState === 1)) this.presence(me, admin, false, ws);
+      const stillVisible = this.state.getWebSockets(me).some((x) => x !== ws && x.readyState === 1 && !this.state.getTags(x).includes('inv'));
+      if (!tags.includes('inv') && !stillVisible) this.presence(me, admin, false, ws);
     } catch {}
     try { ws.close(); } catch {}
   }

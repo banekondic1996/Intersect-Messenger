@@ -1,7 +1,8 @@
 // Intersect Messenger: main application logic.
 import { h, $, toast, openSheet, ic, EMOJI, QUICK_REACTIONS, fmtTime, fmtDay, fmtDur, linkify, hexToRgb } from './ui.js';
 import * as db from './db.js';
-import { api, setCreds, getCreds, setDevice, config as apiConfig, googleLogin, checkPassword } from './api.js';
+import * as cy from './cycle.js';
+import { api, setCreds, getCreds, setDevice, checkPassword } from './api.js';
 import { deriveKeys, normUser, randomPassword, newId, encryptJson, decryptJson, encryptFile, decryptFile, exportKeyB64, importKeyB64, lockBlob, unlockBlob } from './crypto.js';
 import { LIMITS, fmtSize, compressImage, makeAvatar, videoMeta, VoiceRecorder, klipyPick, isKlipyUrl, renderTextImage, getPosition, osmTile } from './media.js';
 import { applyVkb, resetKeyboardFocus, keyboardOpen, hideKeyboard } from './vkb.js';
@@ -78,6 +79,7 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') settle();
     if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+    if (document.visibilityState === 'visible' && S.me && S.settings.cycleShare && Date.now() - (window.__cyAt || 0) > 3600000) { window.__cyAt = Date.now(); syncCycleName(); }
     if (document.visibilityState === 'visible' && !getCreds() && S.me && S.me.matrixOnly) flushOutbox();
     if (document.visibilityState === 'visible' && getCreds()) { if (Date.now() - hiddenAt > 20000 && S.ws && !document.querySelector('.call')) { const old = S.ws; S.ws = null; try { old.close(); } catch {} } connectWS(); pullInbox(); flushOutbox(); if (S.conv) markRead(S.conv); if (Date.now() - lastProfiles > 300000) { lastProfiles = Date.now(); refreshProfiles(); } }
   });
@@ -123,6 +125,13 @@ function showInstallGate() {
 }
 
 // ======================================================= login
+let loginFails = 0, loginUntil = 0;
+// After 2 wrong attempts the button is locked for 10 s (the server enforces the same).
+function lockBtn(btn, label, secs) {
+  const end = Date.now() + secs * 1000; btn.disabled = true;
+  const tick = () => { const left = Math.ceil((end - Date.now()) / 1000); if (left <= 0) { btn.disabled = false; btn.textContent = label; return; } btn.textContent = `Wait ${left}s`; setTimeout(tick, 250); };
+  tick();
+}
 function showLogin(msg = '', setupMode = false) {
   const user = h('input', { class: 'input', placeholder: 'Username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' });
   const pass = h('input', { class: 'input', type: 'password', placeholder: 'Password', autocomplete: 'current-password' });
@@ -133,31 +142,29 @@ function showLogin(msg = '', setupMode = false) {
     onsubmit: async (e) => {
       e.preventDefault();
       err.textContent = '';
+      if (Date.now() < loginUntil) return;
       if (!user.value.trim() || !pass.value) return (err.textContent = 'Enter username and password.');
       if (setupMode && pass.value.length < 8) return (err.textContent = 'Owner password needs at least 8 characters.');
       btn.disabled = true; btn.textContent = 'Deriving keys…';
       try { await doLogin(user.value, pass.value, setupMode ? setup.value : null); }
       catch (ex) {
-        err.textContent = ex.status === 404 ? "That username doesn't exist." : ex.status === 401 ? 'Wrong password.' : ex.status === 403 ? 'Wrong setup key.' : ex.status === 409 ? 'Owner already set up.' : ex.status === 0 ? 'No connection.' : 'Something went wrong.';
-        btn.disabled = false; btn.textContent = setupMode ? 'Create owner account' : 'Log in';
+        err.textContent = ex.status === 404 ? "That username doesn't exist." : ex.status === 401 || (ex.status === 429 && ex.code !== 'locked') ? 'Wrong password.' : ex.status === 403 ? 'Wrong setup key.' : ex.status === 409 ? 'Owner already set up.' : ex.status === 0 ? 'No connection.' : 'Something went wrong.';
+        const label = setupMode ? 'Create owner account' : 'Log in';
+        if (ex.status === 401 || ex.status === 429) loginFails++;
+        if (ex.status === 429 || loginFails >= 2) {
+          const w = Math.max(1, Math.min(10, ex.wait || 10)); loginFails = 0; loginUntil = Date.now() + w * 1000;
+          if (ex.code === 'locked') err.textContent = 'Too many attempts. Please wait a moment.';
+          lockBtn(btn, label, w);
+        } else { btn.disabled = false; btn.textContent = label; }
       }
     },
   }, h('div', { class: 'field' }, user), h('div', { class: 'field' }, pass), setupMode && h('div', { class: 'field' }, setup), err, btn);
+  if (Date.now() < loginUntil) lockBtn(btn, setupMode ? 'Create owner account' : 'Log in', Math.ceil((loginUntil - Date.now()) / 1000));
   const alt = h('div', { class: 'alt' });
   if (!setupMode) {
     // Matrix login works without any Intersect server: your own homeserver does all the work (like Element).
     alt.append(h('div', { class: 'or' }, 'or'));
     alt.append(h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginBottom: '10px' }, onclick: () => openMatrixLogin(null, { standalone: true }) }, 'Log via Matrix'));
-    apiConfig().then((cfg) => {
-    if (cfg.google) {
-      // Same look as the guest button. Google's own (invisible) button sits on top so the click is a genuine Google sign-in.
-      const box = h('div', { class: 'gover' });
-      const wrap = h('div', { class: 'gwrap' }, h('button', { class: 'btn ghost', type: 'button', tabindex: '-1', style: { width: '100%' } }, h('span', { class: 'gicon', html: '<svg viewBox="0 0 48 48" width="18" height="18"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.2 5.5-4.7 7.2l7.6 5.9c4.4-4.1 6.9-10.1 6.9-17.6z"/><path fill="#FBBC05" d="M10.5 28.7A14.5 14.5 0 0 1 9.5 24c0-1.6.3-3.2.8-4.7l-7.9-6.1A24 24 0 0 0 0 24c0 3.9.9 7.5 2.6 10.8l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.6-5.9c-2.1 1.4-4.9 2.3-8.3 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>' }), ' Log in with Google'), box);
-      alt.append(wrap);
-      const w = Math.max(200, Math.min(400, Math.round(wrap.getBoundingClientRect().width) || 280));
-      mountGoogle(box, cfg.google, err, w).catch(() => { wrap.remove(); });
-    }
-    });
   }
   const card = h('div', { class: 'card glass' },
     h('button', { class: 'icon-btn vk-toggle', type: 'button', 'aria-label': 'Private keyboard', title: 'Private on-screen keyboard', html: ic.keyboard, style: { opacity: S.settings.vkb ? 1 : 0.55, background: S.settings.vkb ? 'rgba(var(--accent-rgb),.35)' : '' },
@@ -173,41 +180,6 @@ function showLogin(msg = '', setupMode = false) {
   user.focus();
 }
 
-function loadGsi() {
-  if (window.google && window.google.accounts) return Promise.resolve();
-  return new Promise((res, rej) => { const s = h('script', { src: 'https://accounts.google.com/gsi/client', async: true }); s.onload = res; s.onerror = rej; document.head.append(s); });
-}
-async function mountGoogle(box, clientId, errEl, width = 280) {
-  await loadGsi();
-  google.accounts.id.initialize({
-    client_id: clientId, auto_select: false,
-    callback: async (r) => {
-      errEl.textContent = '';
-      try { await doGoogleLogin(r.credential); }
-      catch (ex) { errEl.textContent = ex.message === 'cancelled' ? '' : ex.status === 0 ? 'No connection.' : 'Google sign-in failed.'; }
-    },
-  });
-  google.accounts.id.renderButton(box, { theme: 'outline', size: 'large', shape: 'rectangular', text: 'signin_with', width });
-}
-
-// Google sign-in: the server verified the Google account and issued a login token. Until a chat password is set the
-// encryption key is derived from the username; afterwards this device asks for the chat password.
-async function doGoogleLogin(credential) {
-  const r = await googleLogin(credential);
-  const u = r.username;
-  setCreds({ username: u, authToken: r.token });
-  try {
-    const info = await api.me();
-    const owner = await db.kvGet('cacheOwner');
-    if (owner && owner !== u) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); }
-    let key = await db.keyGet(u);
-    if (!key) key = r.pwSet ? await askChatPassword(u) : (await deriveKeys(u, u)).key;
-    await db.kvSet('cacheOwner', u);
-    await db.kvSet('session', { username: u, authToken: r.token });
-    await db.keySet(u, key);
-    await startApp(info);
-  } catch (e) { setCreds(null); throw e; }
-}
 function askChatPassword(u) {
   return new Promise((resolve, reject) => {
     let done = false;
@@ -302,7 +274,7 @@ async function startMatrixOnly() {
   await db.kvSet('cacheOwner', 'mx:' + acc.userId); await db.kvSet('mxOnly', true);
   S.me = { username: 'matrix', displayName: acc.userId, isAdmin: false, matrixOnly: true }; S.peer = null;
   S.unread = (await db.kvGet('unread')) || {}; S.nick = '';
-  buildShell(); await mxStart(); renderSidebar(); flushOutbox();
+  buildShell(); await mxStart(); renderSidebar(); flushOutbox(); syncCycleBtn(); syncCycleName();
   applyRetention(); setInterval(applyRetention, 3600000);
   checkShare();
 }
@@ -320,7 +292,7 @@ async function startApp(info) {
   S.me = info.me; S.peer = info.peer; S.vapid = info.vapid; S.klipy = info.klipy;
   S.unread = (await db.kvGet('unread')) || {};
   S.nick = (await db.kvGet('nick')) || '';
-  buildShell();
+  buildShell(); setTimeout(() => { syncCycleBtn(); syncCycleName(); }, 1500);
   if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); }
   mxStart();
   connectWS(); pullInbox(); flushOutbox(); loadMutes(); applyRetention(); setInterval(applyRetention, 3600000);
@@ -392,6 +364,7 @@ function previewOf(r) {
   if (r.type === 'text') return who + r.text;
   if (r.type === 'gif') return who + (r.kind === 'sticker' ? 'Sticker' : 'GIF');
   if (r.type === 'loc') return who + '📍 Location';
+  if (r.type === 'call') return '📞 ' + callText(r);
   return who + ({ image: '📷 Photo', video: '🎬 Video', voice: '🎤 Voice message', file: '📎 ' + (r.name || 'File') }[r.kind] || 'Attachment');
 }
 let sideTimer;
@@ -410,12 +383,12 @@ async function doRenderSidebar() {
   rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0));
   const list = h('div', { class: 'list' });
   rows.filter((r) => !q || r.u.username.includes(q) || (r.u.displayName || '').toLowerCase().includes(q)).forEach(({ u, last, locked }) => {
-    const muted = (S.mutes[u.username] || 0) > Date.now();
+    const muted = isMuted(u.username);
     const itemBtn = h('button', { class: 'item' + (S.conv === u.username ? ' active' : ''), 'data-conv': u.username, onclick: () => { if (itemBtn._lp) { itemBtn._lp = false; return; } if (Date.now() - sideOpened < 500) return; openConv(u.username); } },
       h('div', { class: 'avwrap', onclick: (e) => { if (u.avatar) { e.stopPropagation(); viewAvatar(u); } } }, avatarEl(u, 50)),
       h('div', { class: 'meta' },
         h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username), h('span', { class: 'time' }, last ? fmtTime(last.ts) : '')),
-        h('div', { class: 'prev' }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, locked ? '🔒 Enter password to unlock' : previewOf(last)), h('span', { class: 'row-flex', style: { gap: '4px' } }, muted && h('span', { html: ic.bellOff, style: { opacity: .6, display: 'flex' } }), (S.unread[u.username] || 0) > 0 && h('span', { class: 'badge' }, S.unread[u.username])))));
+        h('div', { class: 'prev' }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, locked ? '🔒 Enter password to unlock' : isMx(u.username) && mxTypingNow(u.username) ? typingEl() : previewOf(last)), h('span', { class: 'row-flex', style: { gap: '4px' } }, muted && h('span', { html: ic.bellOff, style: { opacity: .6, display: 'flex' } }), (S.unread[u.username] || 0) > 0 && h('span', { class: 'badge' }, S.unread[u.username])))));
     longPress(itemBtn, () => itemMenu(u));
     list.append(itemBtn);
   });
@@ -430,6 +403,7 @@ async function doRenderSidebar() {
       h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: sideMenu })),
     h('div', { class: 'side-search' }, h('input', { class: 'input', placeholder: 'Search', value: q, oninput: renderSidebar })),
     list);
+  syncCycleBtn();
   if (keep) { const i = sideEl.querySelector('input'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
   updateBadge();
 }
@@ -456,13 +430,29 @@ function updateBadge() {
 async function markRead(conv) { if (S.unread[conv]) { S.unread[conv] = 0; await db.kvSet('unread', S.unread); renderSidebar(); updateBadge(); } }
 
 // ======================================================= chat view
+let mxMutes = {};
+const isMuted = (conv) => (isMx(conv) ? mxMutes[conv] || 0 : S.mutes[conv] || 0) > Date.now();
 function muteText(conv) {
-  if (isMx(conv)) return null;
-  const u = S.mutes[S.me.isAdmin ? conv : S.me.username] || 0;
+  const u = isMx(conv) ? mxMutes[conv] || 0 : S.mutes[S.me.isAdmin ? conv : S.me.username] || 0;
   if (u <= Date.now()) return null;
   return u > 4e12 ? 'Muted' : 'Muted until ' + fmtTime(u);
 }
-const mxStatus = (conv) => ((mxState === 'offline' ? 'Matrix offline · ' : 'Matrix · ') + (keyCache.has(conv) ? '🔒 password-encrypted' : 'no chat password'));
+// Matrix presence of the other person (polled; many homeservers, matrix.org included, have presence switched off)
+const mxPres = {};
+async function mxPollPresence(conv) {
+  const peer = conv && isMx(conv) && mxPeerOf(conv); if (!peer || !mx.account()) return;
+  if (mxPres[peer] && Date.now() - mxPres[peer].at < 20000) return;
+  mxPres[peer] = { state: 'unknown', at: Date.now() };
+  try { const r = await mx.presence(peer); mxPres[peer] = { state: r.presence || 'unknown', at: Date.now() }; } catch {}
+  if (S.conv === conv) renderHead(conv);
+}
+setInterval(() => { if (S.conv && isMx(S.conv) && document.visibilityState === 'visible') mxPollPresence(S.conv); }, 30000);
+const mxStatus = (conv) => {
+  if (mxState === 'offline') return 'Matrix offline';
+  const peer = mxPeerOf(conv); if (!peer) return 'Matrix room';
+  const st = (mxPres[peer] || {}).state;
+  return st === 'online' ? h('span', { class: 'online' }, 'online') : st === 'unavailable' ? h('span', { class: 'online busy' }, 'away') : st === 'offline' ? 'offline' : 'Matrix';
+};
 const keyCache = new Set();
 const mxIdOf = (conv) => { const r = mxRooms[mxRoomOf(conv)] || {}; return r.peer || r.alias || mxRoomOf(conv); };
 let showUn = false; // admin: tap the name in the chat header to reveal the @username
@@ -475,9 +465,26 @@ function renderHead(conv) {
   headEl.replaceChildren(...[
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', html: ic.back, onclick: () => history.back() }),
     h('div', { onclick: () => viewAvatar(p), style: { cursor: 'zoom-in' }, 'aria-label': 'View profile picture' }, avatarEl(p, 40)),
-    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title' }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (showUn ? mxIdOf(conv) : mxStatus(conv)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? h('span', { class: 'online' }, 'online') : 'offline')),
-    rtc.supported && !isRoom(conv) && !(isMx(conv) && (mxRooms[mxRoomOf(conv)] || {}).group) && h('button', { class: 'icon-btn' + (online ? '' : ' dim'), 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
+    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title', onclick: () => setTimeout(() => marquee(headEl.querySelector('.title')), 40) }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (mxTypingNow(conv) ? typingEl() : showUn ? mxIdOf(conv) : mxStatus(conv)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? (rtc.isBusy(conv) ? h('span', { class: 'online busy' }, 'busy') : h('span', { class: 'online' }, 'online')) : 'offline')),
+    rtc.supported && !isRoom(conv) && !(isMx(conv) && (mxRooms[mxRoomOf(conv)] || {}).group) && h('button', { class: 'icon-btn', 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
     h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: (e) => chatMenu(e, conv) })].filter(Boolean));
+}
+// Tap a title that is too long for the header: it slides sideways to show the rest, rests, then slides back.
+function marquee(el) {
+  if (!el || el._mq || el.scrollWidth <= el.clientWidth + 1) return;
+  el._mq = true;
+  const txt = el.textContent, sp = h('span', { class: 'mq' }, txt); el.replaceChildren(sp); el.style.textOverflow = 'clip';
+  const over = sp.offsetWidth - el.clientWidth + 6;
+  const done = () => { el._mq = false; el.style.textOverflow = ''; if (el.isConnected) el.replaceChildren(txt); };
+  if (over <= 0) return done();
+  (async () => {
+    try {
+      await sp.animate([{ transform: 'translateX(0)' }, { transform: `translateX(-${over}px)` }], { duration: 600 + over * 20, easing: 'linear', fill: 'forwards' }).finished;
+      await new Promise((r) => setTimeout(r, 1500));
+      await sp.animate([{ transform: `translateX(-${over}px)` }, { transform: 'translateX(0)' }], { duration: 500, easing: 'ease', fill: 'forwards' }).finished;
+    } catch {}
+    done();
+  })();
 }
 
 async function openConv(conv) {
@@ -491,7 +498,7 @@ async function openConv(conv) {
   renderHead(conv);
   composerEl.wrap.style.display = '';
   await renderChat();
-  markRead(conv);
+  markRead(conv); mxSendReceipt(conv); mxPollPresence(conv);
   if (S.me.isAdmin && !isMx(conv) && (!(await db.keyGet(conv)) || noKeyConvs.has(conv))) openExistingSheet(conv);
 }
 // Back (phone) first dismisses whatever is on top of the chat: shared panel, search, emoji/attach drawer, keyboard. Only then it leaves the chat.
@@ -723,7 +730,7 @@ function footEl(rec, status) {
     rec.mine && filey && status === 'sending' && h('span', { class: 'pct' }, Math.round((rec.progress || 0) * 100) + '%'),
     rec.mine && (status === 'sending' ? h('span', { html: ic.clock }) : status === 'failed'
       ? h('span', { class: 'fail', html: ic.warn, title: 'Tap to retry', onclick: (e) => { e.stopPropagation(); unitRecs(rec).filter((r) => r.status === 'failed').forEach(retryRec); } })
-      : h('span', { html: ic.check })));
+      : status === 'read' && S.settings.mxReceipts !== false ? h('span', { class: 'rd', html: ic.check2 }) : h('span', { html: ic.check })));
 }
 
 function mediaBox(rec, inAlbum = false) {
@@ -761,6 +768,7 @@ function rowFor(bubble, rec, gap, extra = {}) {
   if (rec.reply) bubble.prepend(quoteEl(rec));
   if (rec.nick && !rec.mine) bubble.prepend(h('div', { class: 'nick' }, rec.nick));
   const row = h('div', { class: 'row ' + (rec.mine ? 'mine' : 'theirs') + (gap ? ' gap-top' : ''), 'data-id': rec.id, ...extra }, bubble);
+  fadeWire(bubble, rec);
   if (rec.type === 'media' && rec.kind === 'image' && rec.status !== 'sending') { // heart button sits beside the photo, vertically centred
     const hearted = Object.values(rec.liked_by || {}).includes(quickRx()[0]);
     const heart = h('button', { type: 'button', class: 'mheart' + (hearted ? ' on' : ''), 'aria-label': 'React', html: hearted ? quickRx()[0] : '♡', onclick: (e) => { e.stopPropagation(); setReaction(rec, quickRx()[0]); } });
@@ -825,6 +833,9 @@ function buildRow(rec, gap = false) {
         h('div', { class: 'ficon', html: ic.file }), h('div', {}, h('div', { class: 'fname' }, rec.name || 'File'), h('div', { class: 'fsize' }, fmtSize(rec.size || 0)))), foot);
     }
     if (rec.mine && rec.status === 'sending' && rec.kind !== 'image' && rec.kind !== 'video') bubble.append(h('div', { class: 'prog' }, h('i', { style: { width: (rec.progress || 0) * 100 + '%' } })));
+  } else if (rec.type === 'call') {
+    bubble.classList.add('callmsg'); if (rec.res === 'missed') bubble.classList.add('missed');
+    bubble.append(h('span', { class: 'cicon', html: rec.video ? ic.video : ic.phone }), h('span', { class: 'txt' }, callText(rec)), h('span', { class: 'foot' }, fmtTime(rec.ts)));
   } else if (rec.type === 'poll') {
     bubble.classList.add('poll');
     const meId = mx.account() && mx.account().userId, votes = rec.votes || {};
@@ -1048,7 +1059,7 @@ function buildComposer() {
     taiItem);
   setTaiLabel(); syncP2pItem();
   inputEl = h('textarea', { rows: 1, placeholder: textAsImage ? 'Message (sent as image)' : 'Message', enterkeyhint: 'send', autocapitalize: 'sentences' });
-  inputEl.addEventListener('input', () => { autoGrow(); syncSend(); if (menuEl && menuEl.classList.contains('open')) menuEl.classList.remove('open'); });
+  inputEl.addEventListener('input', () => { autoGrow(); syncSend(); mxTypePing(); if (menuEl && menuEl.classList.contains('open')) menuEl.classList.remove('open'); });
   inputEl.addEventListener('focus', closeDrawer);
   // Enter sends on desktop; the on-screen private keyboard sends a synthetic (untrusted) Enter, which also sends.
   inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && (!isTouch || !e.isTrusted)) { e.preventDefault(); sendText(); } });
@@ -1080,7 +1091,7 @@ function setTextAsImage(on) {
   toast(on ? 'Text will be sent as an image' : 'Text will be sent as normal text');
 }
 function autoGrow() { inputEl.style.height = 'auto'; inputEl.style.height = Math.min(inputEl.scrollHeight, 140) + 'px'; }
-function syncSend() { const has = !!inputEl.value.trim(); sendBtn.classList.toggle('mic', !has); sendBtn.innerHTML = has ? ic.send : ic.mic; }
+function syncSend() { const has = !!inputEl.value.trim(); if (!has) mxTypeStop(); sendBtn.classList.toggle('mic', !has); sendBtn.innerHTML = has ? ic.send : ic.mic; }
 function closeDrawer() { drawerEl && drawerEl.classList.remove('open'); menuEl && menuEl.classList.remove('open'); }
 
 function openDrawer(kind) {
@@ -1465,8 +1476,23 @@ const rtc = createRtc({
   name: (conv) => { try { return profileOf(conv).displayName || conv; } catch { return conv; } },
   onFile: (f) => p2pFile(f),
   autoAccept: () => S.settings.p2pAuto !== false,
+  busy: () => myStatus() === 'busy',
+  callLog: (o) => logCall(o),
+  bgDefault: () => !!S.settings.bgRemove,
   changed: () => { if (S.conv && headEl) renderHead(S.conv); },
 });
+const callText = (r) => {
+  const kind = r.video ? 'Video call' : 'Voice call';
+  return { done: `${kind} · ${fmtDur(r.dur || 0)}`, missed: r.video ? 'Missed video call' : 'Missed call', declined: r.dir === 'in' ? 'Declined call' : 'Call declined', noanswer: 'No answer', busy: 'Busy', cancelled: 'Cancelled call' }[r.res] || kind;
+};
+async function logCall({ conv, dir, video, res, dur }) {
+  if (!conv || !S.me) return;
+  const rec = { id: 'c' + newId(), conv, mine: dir === 'out', ts: Date.now(), type: 'call', dir, video: !!video, res, dur: dur || 0, liked_by: {}, status: 'sent' };
+  await db.msgPut(rec);
+  if (V.conv === conv) { addRow(rec); V.stick(); }
+  if (res === 'missed' && V.conv !== conv) { S.unread[conv] = (S.unread[conv] || 0) + 1; await db.kvSet('unread', S.unread); updateBadge(); }
+  renderSidebar();
+}
 async function p2pFile({ conv, id, name, mime, size, blob, mine }) {
   const kind = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : 'file';
   const rec = { id, conv, mine, ts: Date.now(), type: 'media', kind, mime, name, size, w: 0, h: 0, dur: 0, liked_by: {}, p2p: true, ...(mine ? { status: 'sent', progress: 1, uploaded: true } : {}) };
@@ -1489,6 +1515,7 @@ function pickDirect() {
 function connectWS() {
   if (S.ws || !getCreds() || !S.me) return;
   let ws, hb;
+  api.statusHint = myStatus();
   try { ws = new WebSocket(api.wsUrl()); } catch { return; }
   S.ws = ws;
   ws.onopen = () => { pullInbox(); flushOutbox(); if (S.conv) rtc.peek(S.conv); hb = setInterval(() => { try { ws.send('ping'); } catch {} }, 50000); };
@@ -1542,6 +1569,7 @@ async function loadMutes() {
 function openMuteSheet(conv) {
   const target = S.me.isAdmin ? conv : S.me.username;
   const set = async (ms, label) => {
+    if (isMx(conv)) { if (ms) mxMutes[conv] = ms < 0 ? 9e15 : Date.now() + ms; else delete mxMutes[conv]; await db.kvSet('mxmutes', mxMutes); toast(ms ? `Muted ${label}` : 'Unmuted'); renderHead(S.conv); renderSidebar(); sh.close(); return; }
     try { const r = await api.mute(target, ms); if (r.until) S.mutes[target] = r.until; else delete S.mutes[target]; toast(ms ? `Muted ${label}` : 'Unmuted'); renderHead(S.conv); renderSidebar(); sh.close(); } catch (e) { toast('Could not change mute'); }
   };
   const sh = openSheet('Mute notifications', h('div', { class: 'pill-row' },
@@ -1659,12 +1687,28 @@ function openSettings() {
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Message sound'), h('div', { class: 'muted' }, 'Short sound for new messages while the app is open.')),
         h('button', { class: 'switch' + (s.sound !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.sound !== false), onclick: async () => { s.sound = s.sound === false; await saveSettings(); if (s.sound !== false) playPing(); render(); } }, h('i', {}))),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Push notifications'), h('div', { class: 'muted' }, ('Notification' in window ? Notification.permission : 'unsupported'))), h('button', { class: 'btn ghost', onclick: async () => { await enablePush(); render(); } }, 'Enable')),
+      rtc.supported && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Remove background during video call'), h('div', { class: 'muted' }, 'Replaces your background with a random wallpaper, processed on this device. You can also switch it on or off with the button in the call.')),
+        h('button', { class: 'switch' + (s.bgRemove ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.bgRemove), onclick: async () => { s.bgRemove = !s.bgRemove; await saveSettings(); render(); } }, h('i', {}))),
       !S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, S.me.isAdmin ? 'Mute everything' : 'Mute'), h('button', { class: 'btn ghost', onclick: () => { if (S.me.isAdmin) openMuteAll(); else openMuteSheet(S.me.username); } }, 'Options')),
 
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Test notification'), h('div', { class: 'muted' }, 'Delayed test: tap, then close the app completely.')),
         h('div', { class: 'row-flex' }, h('button', { class: 'btn ghost', onclick: () => runPushTest(0) }, 'Now'), h('button', { class: 'btn ghost', onclick: () => runPushTest(15) }, 'In 15 s'))),
       isAndroid && h('p', { class: 'muted' }, 'Android: if nothing arrives after swiping the app away, open system Settings → Apps → Intersect → Battery and choose Unrestricted, and make sure notifications are allowed for Chrome/the installed app.'),
 
+      mx.account() && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Show read receipt'), h('div', { class: 'muted' }, 'Matrix chats: tell people when you read their messages, and show a double checkmark when they read yours.')),
+        h('button', { class: 'switch' + (s.mxReceipts !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.mxReceipts !== false), onclick: async () => { s.mxReceipts = s.mxReceipts === false; await saveSettings(); render(); } }, h('i', {}))),
+      mx.account() && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Show now typing'), h('div', { class: 'muted' }, 'Matrix chats: show three jumping dots when someone is typing, and let them see when you are.')),
+        h('button', { class: 'switch' + (s.mxTyping !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.mxTyping !== false), onclick: async () => { s.mxTyping = s.mxTyping === false; await saveSettings(); render(); } }, h('i', {}))),
+      h('div', { class: 'sec' }, 'Hidden'),
+      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Hidden options'), h('div', { class: 'muted' }, 'Shows extra options in settings.')),
+        h('button', { class: 'switch' + (s.hidden ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.hidden), onclick: async () => { s.hidden = !s.hidden; await saveSettings(); syncCycleBtn(); render(); } }, h('i', {}))),
+      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Fading messages'), h('div', { class: 'muted' }, 'Messages hide themselves a while after you have seen them. Tap a bubble to reveal it again.')),
+        h('button', { class: 'switch' + (s.fading ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.fading), onclick: async () => { s.fading = !s.fading; await saveSettings(); if (S.conv) renderChat(); render(); } }, h('i', {}))),
+      s.hidden && h('div', { class: 'sec' }, 'Menstrual calendar'),
+      s.hidden && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Menstrual calendar'), h('div', { class: 'muted' }, 'Adds a 🩸 button to the chat list. Your dates stay on this device only.')),
+        h('button', { class: 'switch' + (s.cycle ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.cycle), onclick: async () => { s.cycle = !s.cycle; if (!s.cycle) s.cycleShare = false; await saveSettings(); syncCycleBtn(); syncCycleName(true, true); render(); } }, h('i', {}))),
+      s.hidden && s.cycle && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Share menstrual state'), h('div', { class: 'muted' }, 'Adds a mood emoji to the end of your name, based on where you are in your cycle.')),
+        h('button', { class: 'switch' + (s.cycleShare ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.cycleShare), onclick: async () => { s.cycleShare = !s.cycleShare; await saveSettings(); syncCycleName(true, true); render(); } }, h('i', {}))),
       h('div', { class: 'sec' }, 'Privacy'),
       rtc.supported && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Direct transfer (P2P)'), h('div', { class: 'muted' }, 'Photos, videos and files go straight device-to-device when both of you are online, without a prompt. Turn off to send only on request via the attach menu.')),
         h('button', { class: 'switch' + (s.p2pAuto !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.p2pAuto !== false), onclick: async () => { s.p2pAuto = s.p2pAuto === false; await saveSettings(); render(); } }, h('i', {}))),
@@ -1933,6 +1977,50 @@ const isMx = (c) => typeof c === 'string' && c.startsWith(MX);
 const mxRoomOf = (c) => c.slice(MX.length);
 const mx = createMatrix({ load: () => db.kvGet('matrix'), save: (v) => (v ? db.kvSet('matrix', v) : db.kvDel('matrix')) });
 let mxRooms = {}, mxInvites = {}, mxState = 'off';
+let mxIgnored = new Set(), mxTyping = {}, mxLastRcpt = {}, mxTypingOn = 0, mxTypingT = 0, mxTypingRoom = null;
+const mxPeerOf = (conv) => { const r = mxRooms[mxRoomOf(conv)] || {}; return !r.group && r.peer && /^@/.test(r.peer) ? r.peer : null; };
+const mxTypingNow = (conv) => S.settings.mxTyping !== false && (mxTyping[mxRoomOf(conv)] || []).length > 0;
+const typingEl = () => h('span', { class: 'typing', 'aria-label': 'typing' }, h('i'), h('i'), h('i'));
+async function mxToggleBlock(uid) {
+  const blocked = mxIgnored.has(uid);
+  if (!confirm(blocked ? `Unblock ${uid}?` : `Block ${uid}? You will stop receiving their messages and invitations (Matrix ignore list).`)) return;
+  const next = new Set(mxIgnored); if (blocked) next.delete(uid); else next.add(uid);
+  try { await mx.setIgnored([...next]); mxIgnored = next; toast(blocked ? 'Unblocked' : 'Blocked'); } catch { toast('Could not update the block list'); }
+}
+// typing notification (m.typing): sent while you type, shown as three jumping dots
+function mxTypePing() {
+  if (!S.conv || !isMx(S.conv) || S.settings.mxTyping === false || !mx.account()) return;
+  if (!inputEl.value.trim()) return mxTypeStop();
+  const room = mxRoomOf(S.conv);
+  if (!mxTypingOn || mxTypingRoom !== room || Date.now() - mxTypingOn > 4000) { mxTypingOn = Date.now(); mxTypingRoom = room; mx.typing(room, true).catch(() => {}); }
+  clearTimeout(mxTypingT); mxTypingT = setTimeout(mxTypeStop, 5000);
+}
+function mxTypeStop() {
+  clearTimeout(mxTypingT);
+  if (!mxTypingOn) return;
+  const room = mxTypingRoom; mxTypingOn = 0; mxTypingRoom = null;
+  if (room && mx.account()) mx.typing(room, false).catch(() => {});
+}
+// read receipts (m.read; m.read.private when you switched them off so the server still knows what you read)
+async function mxSendReceipt(conv) {
+  if (!isMx(conv) || !mx.account() || document.visibilityState !== 'visible') return;
+  const roomId = mxRoomOf(conv);
+  const last = (await db.msgsByConv(conv, 60)).filter((r) => !r.mine && r.eid && r.type !== 'call').sort((x, y) => y.ts - x.ts)[0];
+  if (!last || mxLastRcpt[roomId] === last.eid) return;
+  mxLastRcpt[roomId] = last.eid;
+  try { await mx.receipt(roomId, last.eid, S.settings.mxReceipts === false); } catch {}
+}
+async function mxReceiptsIn(roomId, content, me) {
+  if (S.settings.mxReceipts === false) return;
+  const conv = MX + roomId, recs = await db.msgsByConv(conv, 2000);
+  let best = 0;
+  for (const [eid, types] of Object.entries(content || {})) {
+    if (!Object.keys((types && types['m.read']) || {}).some((u) => u !== me)) continue;
+    const r = recs.find((x) => x.eid === eid); if (r) best = Math.max(best, r.ts);
+  }
+  if (!best) return;
+  for (const r of recs) if (r.mine && r.ts <= best && r.type !== 'call' && r.status !== 'read' && r.status !== 'sending' && r.status !== 'failed') { r.status = 'read'; await db.msgPut(r); if (V.conv === conv) updateRow(r); }
+}
 const mxSave = () => Promise.all([db.kvSet('mxrooms', mxRooms), db.kvSet('mxinvites', mxInvites)]);
 const mxEnabled = () => !!S.me && !isRoom(S.me.username);
 const roleOf = (conv) => (isMx(conv) ? 'u' : S.me.isAdmin ? 'a' : 'u'); // my side in liked_by / pins
@@ -1942,6 +2030,8 @@ async function mxStart() {
   if (!mxEnabled()) return;
   mxRooms = (await db.kvGet('mxrooms')) || {}; mxInvites = (await db.kvGet('mxinvites')) || {};
   if (!(await mx.init())) return;
+  mxMutes = (await db.kvGet('mxmutes')) || {};
+  mx.ignored().then((l) => { mxIgnored = new Set(l); }).catch(() => {}); applyStatus(false);
   if (!mx.isRunning()) mx.start(mxOnSync, (st) => { mxState = st; if (st === 'auth') { toast('Matrix session expired. Log in again in Settings.', 5000); } });
 }
 async function mxName(userId) {
@@ -1970,7 +2060,14 @@ async function mxOnSync(r, initial) {
     delete mxInvites[id];
     if (!mxRooms[id] || !mxRooms[id].name) await mxResolve(id);
     for (const ev of (jr.timeline && jr.timeline.events) || []) { try { await mxIncoming(id, ev, initial); } catch {} }
+    for (const ev of (jr.ephemeral && jr.ephemeral.events) || []) {
+      try {
+        if (ev.type === 'm.typing') { const ids = ((ev.content || {}).user_ids || []).filter((u) => u !== me), was = (mxTyping[id] || []).length > 0; mxTyping[id] = ids; if (was !== ids.length > 0 && S.conv === MX + id) renderHead(S.conv); }
+        else if (ev.type === 'm.receipt') await mxReceiptsIn(id, ev.content, me);
+      } catch {}
+    }
   }
+  if (S.conv && isMx(S.conv)) mxSendReceipt(S.conv);
   await mxSave(); renderSidebar();
 }
 const mxDescribe = (p) => (p.t === 'gif' ? '[GIF]' : p.t === 'loc' ? '📍 Location' : p.t === 'media' ? `[${p.kind || 'file'}] ${p.name || ''}`.trim() : '');
@@ -2067,8 +2164,8 @@ async function mxIncoming(roomId, ev, initial) {
   const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen && !initial ? 'in' : null }); V.stick(); }
   if (!seen && !mine && !initial) {
-    S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing();
-    if (document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
+    S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); if (!isMuted(conv)) playPing();
+    if (!isMuted(conv) && document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
   }
 }
 async function mxTransmit(rec) {
@@ -2163,9 +2260,9 @@ function openMatrixLogin(then, { standalone = false } = {}) {
   const err = h('div', { class: 'err' });
   const btn = h('button', { class: 'btn', type: 'submit' }, 'Log in');
   const sh = openSheet('Log in to Matrix', h('form', { onsubmit: async (e) => {
-    e.preventDefault(); err.textContent = ''; btn.disabled = true; btn.textContent = 'Logging in…';
+    e.preventDefault(); if (Date.now() < loginUntil) return; err.textContent = ''; btn.disabled = true; btn.textContent = 'Logging in…';
     try { await mx.login(un.value, pw.value, hs.value); sh.close(); if (standalone) return startMatrixOnly(); await mxStart(); toast('Matrix connected'); renderSidebar(); then && then(); }
-    catch (ex) { err.textContent = ex.status === 403 ? 'Wrong Matrix ID or password.' : ex.status === 0 ? 'Could not reach the homeserver' + (ex.hs ? ' (' + ex.hs + ')' : '') + '.' : (ex.message || 'Login failed') + (ex.hs ? ' (' + ex.hs + ')' : ''); btn.disabled = false; btn.textContent = 'Log in'; }
+    catch (ex) { err.textContent = ex.status === 403 ? 'Wrong Matrix ID or password.' : ex.status === 0 ? 'Could not reach the homeserver' + (ex.hs ? ' (' + ex.hs + ')' : '') + '.' : (ex.message || 'Login failed') + (ex.hs ? ' (' + ex.hs + ')' : ''); if (ex.status === 403 || ex.status === 429) loginFails++; if (loginFails >= 2 || ex.status === 429) { loginFails = 0; loginUntil = Date.now() + 10000; lockBtn(btn, 'Log in', 10); } else { btn.disabled = false; btn.textContent = 'Log in'; } }
   } },
     h('p', { class: 'muted' }, 'Your messages with other people go straight to your Matrix homeserver, not through this app’s server. Your Matrix password is sent only to your homeserver and is not stored here.'),
     hs, un, pw, err, btn), { center: true });
@@ -2211,7 +2308,7 @@ function openMxChatMenu(conv) {
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openMxPassword(id); } }, 'Chat password'),
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); openMxInvitePeople(id); } }, 'Invite people'),
     h('button', { class: 'btn ghost', style: { width: '100%', marginBottom: '10px' }, onclick: () => { sh.close(); clearLocalChat(conv); } }, 'Clear messages on this device'),
-    h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); mxDeleteChat(conv); } }, 'Delete chat')), { center: true });
+    h('button', { class: 'btn danger', style: { width: '100%' }, onclick: () => { sh.close(); mxDeleteChat(conv); } }, 'Leave chat')), { center: true });
 }
 function openMxPassword(id) {
   const pw = h('input', { class: 'input', type: 'password', placeholder: 'Chat password' });
@@ -2234,9 +2331,22 @@ function popMenu(anchor, items) {
   setTimeout(() => document.addEventListener('pointerdown', off, true), 0);
   document.body.append(pop);
 }
+const STATUS_INFO = { auto: ['Auto', 'Shown as online while the app is open.'], busy: ['Busy', 'Incoming calls are declined automatically.'], invisible: ['Invisible', 'Others see you as offline. You still receive everything.'] };
+const myStatus = () => (STATUS_INFO[S.settings.status] ? S.settings.status : 'auto');
+function applyStatus(reconnect) {
+  api.statusHint = myStatus();
+  if (reconnect && S.ws) { const old = S.ws; S.ws = null; connectWS(); try { old.close(); } catch {} }
+  if (mx.account()) mx.setPresence(myStatus() === 'invisible' ? 'offline' : myStatus() === 'busy' ? 'unavailable' : 'online').catch(() => {});
+}
+function openStatus() {
+  const sh = openSheet('Status', h('div', {}, ['auto', 'busy', 'invisible'].map((k) =>
+    h('button', { type: 'button', class: 'btn ' + (myStatus() === k ? '' : 'ghost'), style: { width: '100%', marginBottom: '8px', textAlign: 'left' }, onclick: async () => { S.settings.status = k; await saveSettings(); applyStatus(true); sh.close(); toast('Status: ' + STATUS_INFO[k][0]); } },
+      h('div', { style: { fontWeight: 700 } }, STATUS_INFO[k][0]), h('div', { style: { fontSize: '12px', opacity: .8, fontWeight: 400 } }, STATUS_INFO[k][1])))), { center: true });
+}
 function sideMenu(e) {
   popMenu(e.currentTarget, [
     S.conv && !isNarrow() && [ic.search, 'Search in chat', openSearch],
+    [`<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="6.5" fill="${{ auto: '#2fb36d', busy: '#e5484d', invisible: '#8a8f98' }[myStatus()]}"/></svg>`, 'Status: ' + STATUS_INFO[myStatus()][0], openStatus],
     [ic.qr, 'Share profile', openShareProfile],
     [ic.qr, 'Scan QR', openScanQr],
     mx.account() && [ic.lock, 'Sessions', openSessions],
@@ -2250,8 +2360,9 @@ function chatMenu(e, conv) {
     [ic.image, 'Shared media', () => openMediaPanel()],
     isMx(conv) && [ic.lock || ic.gear, 'Chat password', () => openMxPassword(mxRoomOf(conv))],
     isMx(conv) && [ic.userPlus, 'Invite people', () => openMxInvitePeople(mxRoomOf(conv))],
-    (!S.me.isAdmin || isMx(conv)) && [ic.close, isMx(conv) ? 'Delete chat' : 'Clear chat', () => (isMx(conv) ? mxDeleteChat(conv) : clearLocalChat(conv))],
-    !isMx(conv) && [muteText(conv) ? ic.bellOff : ic.bell, muteText(conv) ? 'Muted · change' : 'Mute notifications', () => openMuteSheet(conv)],
+    isMx(conv) && mxPeerOf(conv) && [ic.block, mxIgnored.has(mxPeerOf(conv)) ? 'Unblock user' : 'Block user', () => mxToggleBlock(mxPeerOf(conv))],
+    (!S.me.isAdmin || isMx(conv)) && [ic.trash, 'Clear chat', () => clearLocalChat(conv)],
+    [muteText(conv) ? ic.bellOff : ic.bell, muteText(conv) ? 'Muted · change' : 'Mute notifications', () => openMuteSheet(conv)],
     S.me.isAdmin && !isMx(conv) && [ic.dotsV, 'Chat options', () => openChatMenu(conv)],
     [ic.gear, 'Settings', openSettings]]);
 }
@@ -2394,7 +2505,9 @@ function wireSwipe(chat) {
         chat.style.transition = 'transform .22s ease-out'; sideEl.style.transition = 'opacity .22s'; void chat.offsetWidth;
         chat.style.transform = 'translateX(100%)'; sideEl.style.opacity = '1'; sideEl.style.pointerEvents = 'auto';
         chat.style.pointerEvents = 'none';
-        swipeBack = true; setTimeout(() => { swipeBack = false; }, 800);
+        // Leave the chat right now. Waiting for the async popstate let a quick tap on another chat open it, only for the late popstate to close it again.
+        ignorePop = true; setTimeout(() => { ignorePop = false; }, 800);
+        hideKeyboard(); closeDrawer(); closeChat();
         history.back();
         setTimeout(() => { chat.style.transition = chat.style.transform = chat.style.pointerEvents = ''; sideEl.style.transition = sideEl.style.opacity = sideEl.style.visibility = sideEl.style.pointerEvents = ''; }, 460);
       } else {
@@ -2499,6 +2612,91 @@ async function mxDeleteChat(conv) {
 }
 
 
+// ======================================================= menstrual calendar
+let periods = null; // ISO dates marked as period days (device only)
+async function loadPeriods() { if (!periods) periods = (await db.kvGet('periods')) || []; return periods; }
+function syncCycleBtn() {
+  if (!sideEl) return;
+  let b = sideEl.querySelector('.cycle-fab');
+  if (!(S.settings.cycle && S.settings.hidden)) { b && b.remove(); return; }
+  if (!b) { b = h('button', { class: 'cycle-fab', type: 'button', 'aria-label': 'Menstrual calendar', onclick: openCycle }, '🩸'); sideEl.append(b); }
+}
+// Keep the emoji at the end of the display name in step with the calendar (Intersect profile and Matrix profile).
+async function syncCycleName(force = false, loud = false) {
+  if (!S.me) return;
+  await loadPeriods();
+  const on = !!(S.settings.cycle && S.settings.cycleShare);
+  const st = on ? cy.stateFor(cy.model(periods), cy.todayN()) : null;
+  const em = st && st.emoji ? st.emoji : '';
+  const withEm = (name) => { const base = String(name || '').replace(cy.EMOJI_RE, '').trim().slice(0, 34); return em ? `${base} ${em}` : base; };
+  let failed = false;
+  if (!S.me.matrixOnly && getCreds()) {
+    try {
+      const want = withEm(S.me.displayName);
+      if (want !== S.me.displayName) { await api.saveProfile({ displayName: want }); S.me.displayName = want; renderSidebar(); }
+    } catch { failed = true; }
+  }
+  const acc = mx.account();
+  if (acc) {
+    try {
+      const prof = await mx.myProfile();
+      const cur = prof && typeof prof.displayname === 'string' ? prof.displayname : null;
+      if (cur !== null) { const want = withEm(cur); if (want !== cur) { await mx.setDisplayName(want); if (S.me.matrixOnly) { S.me.displayName = want; renderSidebar(); } } }
+      else failed = true;
+    } catch { failed = true; }
+  }
+  if (failed && loud) toast('Could not update your name');
+}
+async function openCycle() {
+  await loadPeriods();
+  let view = new Date(); view = new Date(view.getFullYear(), view.getMonth(), 1);
+  const title = h('div', { class: 'cy-title' }), grid = h('div', { class: 'cy-grid' }), status = h('div', { class: 'cy-status' });
+  const persist = async () => { await db.kvSet('periods', periods); await syncCycleName(true, true); };
+  const draw = () => {
+    const m = cy.model(periods), today = cy.todayN();
+    title.textContent = view.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+    const first = new Date(view.getFullYear(), view.getMonth(), 1), lead = (first.getDay() + 6) % 7, last = new Date(view.getFullYear(), view.getMonth() + 1, 0).getDate();
+    const cells = [...['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map((d) => h('div', { class: 'cy-dow' }, d)), ...Array.from({ length: lead }, () => h('div'))];
+    for (let d = 1; d <= last; d++) {
+      const n = Math.floor(Date.UTC(view.getFullYear(), view.getMonth(), d) / 86400000), ph = cy.phaseOf(m, n), id = cy.iso(n);
+      cells.push(h('button', { type: 'button', class: 'cy-day' + (ph ? ` ${ph.phase}${ph.pred ? ' pred' : ''}` : '') + (n === today ? ' today' : '') + (m.set.has(n) ? ' marked' : ''),
+        onclick: async () => { const i = periods.indexOf(id); if (i >= 0) periods.splice(i, 1); else periods.push(id); periods.sort(); await persist(); draw(); } }, String(d)));
+    }
+    grid.replaceChildren(...cells);
+    const st = cy.stateFor(m, today);
+    if (!st) status.replaceChildren(h('div', {}, 'Tap the days of your period to start.'));
+    else {
+      const nx = new Date(st.next * 86400000);
+      status.replaceChildren(h('div', { class: 'cy-now' }, `Today: ${st.label} phase${st.emoji ? ' ' + st.emoji : ''}`),
+        h('div', { class: 'muted' }, `Day ${st.cycleDay} of your cycle · next period expected ${nx.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' })}`));
+    }
+  };
+  const nav = (dm) => { view = new Date(view.getFullYear(), view.getMonth() + dm, 1); draw(); };
+  openSheet('Menstrual calendar', h('div', { class: 'cy' },
+    h('div', { class: 'cy-nav' }, h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Previous month', onclick: () => nav(-1) }, '‹'), title, h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Next month', onclick: () => nav(1) }, '›')),
+    grid, status,
+    h('div', { class: 'cy-legend' }, [['mens', 'Menstruation'], ['fol', 'Follicular'], ['ovu', 'Ovulation'], ['lut', 'Luteal']].map(([c, l]) => h('span', {}, h('i', { class: c }), l))),
+    h('p', { class: 'muted', style: { fontSize: '12px' } }, 'Tap a date to add or remove a period day. Lighter colours are predictions. Stored only on this device.')), { center: true });
+  draw();
+}
+
+
+// ===== fading messages: after a bubble has been on screen for a while it blanks out (text transparent, photos black); tap reveals it again for the same time
+const fadedIds = new Set();
+const fadeIO = 'IntersectionObserver' in window ? new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting && e.target._fadeStart) e.target._fadeStart(); else if (e.target._fadeStop) e.target._fadeStop(); }, { threshold: 0.6 }) : null;
+function fadeMs(rec) { const n = rec.type === 'text' ? String(rec.text || '').length : rec.type === 'poll' ? String(rec.q || '').length : 40; return Math.min(30000, Math.max(3000, 2000 + n * 70)); }
+function fadeWire(bubble, rec) {
+  if (!S.settings.fading || !rec || rec.type === 'locked' || rec.type === 'sticker') return;
+  const key = String(rec.id || ''), ms = fadeMs(rec); let t = 0, visible = false;
+  const hide = () => { t = 0; bubble.classList.add('fade'); fadedIds.add(key); };
+  const arm = () => { clearTimeout(t); t = setTimeout(hide, ms); };
+  if (fadedIds.has(key)) bubble.classList.add('fade');
+  bubble._fadeStart = () => { visible = true; if (!fadedIds.has(key) && !t && document.visibilityState === 'visible') arm(); };
+  bubble._fadeStop = () => { visible = false; };
+  bubble.addEventListener('click', (e) => { if (!bubble.classList.contains('fade')) return; e.stopPropagation(); e.preventDefault(); bubble.classList.remove('fade'); fadedIds.delete(key); arm(); }, true);
+  if (fadeIO) fadeIO.observe(bubble); else bubble._fadeStart();
+}
+
 // ======================================================= polls
 function applyVote(r, sender, ids) {
   const ok = new Set(r.opts.map((o) => o.id));
@@ -2538,7 +2736,7 @@ function openPollSheet() {
 }
 
 // ======================================================= about / Matrix sessions / Matrix rooms
-const APP_VERSION = '27';
+const APP_VERSION = '32';
 function openAbout() {
   openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
     h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });

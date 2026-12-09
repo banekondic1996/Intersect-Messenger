@@ -40,7 +40,7 @@ async function call(method, path, body, opts = {}) {
   }
   if (opts.raw) return res;
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, data.error);
+  if (!res.ok) throw Object.assign(new ApiError(res.status, data.error), { wait: data.wait });
   return data;
 }
 
@@ -89,6 +89,6 @@ export const api = {
   },
   wsUrl() {
     const p = location.protocol === 'https:' ? 'wss' : 'ws';
-    return `${p}://${location.host}/api/ws?u=${encodeURIComponent(creds.username)}&a=${creds.authToken}`;
+    return `${p}://${location.host}/api/ws?u=${encodeURIComponent(creds.username)}&a=${creds.authToken}&st=${encodeURIComponent(api.statusHint || 'auto')}`;
   },
 };

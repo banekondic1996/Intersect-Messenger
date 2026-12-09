@@ -5,6 +5,7 @@
 import { h, ic, toast, fmtDur } from './ui.js';
 import { newId, encryptJson, decryptJson } from './crypto.js';
 import { boostAudio } from './media.js';
+import { bgEffect, loadWallpaper } from './bgfx.js';
 
 export const P2P_MAX = 200 * 1024 * 1024;
 const CHUNK = 16 * 1024, SLICE = 256 * 1024, HIGH = 1 << 20, LOW = 1 << 18;
@@ -76,7 +77,7 @@ export function createRtc(env) {
     switch (o.op) {
       case 'offer':
         if (mine && cur.role === 'receiver') return acceptOffer(cur, o);
-        if (cur || ring) return void sig(conv, sid, { op: 'bye', why: 'busy' });
+        if (cur || ring || (env.busy && env.busy())) { env.callLog && env.callLog({ conv, dir: 'in', video: !!o.video, res: 'missed' }); return void sig(conv, sid, { op: 'bye', why: 'busy' }); }
         return incomingCall(conv, sid, o);
       case 'answer':
         if (mine && cur.pc && !cur.remoteSet && (cur.role === 'caller' || cur.role === 'sender')) { await cur.pc.setRemoteDescription({ type: 'answer', sdp: String(o.sdp) }); await flush(cur); }
@@ -99,7 +100,7 @@ export function createRtc(env) {
       case 'taken': if (ring && ring.sid === sid) dismissRing('Answered on another device'); return;
       case 'bye':
         if (mine) end(cur, { busy: 'They are busy', declined: 'Declined', noanswer: 'No answer' }[o.why] || (cur.kind === 'call' ? 'Call ended' : 'Transfer cancelled'), false);
-        else if (ring && ring.sid === sid) dismissRing(m.echo ? null : ring.kind === 'call' ? 'Missed call' : null);
+        else if (ring && ring.sid === sid) dismissRing(m.echo ? null : ring.kind === 'call' ? 'Missed call' : null, !m.echo && ring.kind === 'call' ? 'missed' : null);
         return;
       case 'ft-offer': {
         const size = Number(o.size);
@@ -129,12 +130,11 @@ export function createRtc(env) {
   async function startCall(conv, video) {
     if (!supported) return toast('Calls are not supported in this browser');
     if (cur || ring) return toast('Finish the current call or transfer first');
-    if (!isOnline(conv)) return toast('They are offline. Calls need both of you online.');
     if (!(await env.keys(conv))[0]) return toast('Enter their password first');
     const s = cur = { sid: newId(), conv, kind: 'call', role: 'caller', video };
     showCall(s, 'Calling…');
     try {
-      s.stream = await getMedia(s, video); s.localEl.srcObject = s.stream;
+      s.stream = await getMedia(s, video); await initBg(s); s.localEl.srcObject = s.stream;
       const pc = await newPc(s);
       s.stream.getTracks().forEach((t) => pc.addTrack(t, s.stream));
       await pc.setLocalDescription(await pc.createOffer());
@@ -154,7 +154,7 @@ export function createRtc(env) {
     showCall(s, 'Connecting…');
     sig(r.conv, r.sid, { op: 'taken' }, true);
     try {
-      s.stream = await getMedia(s, r.o.video); s.localEl.srcObject = s.stream;
+      s.stream = await getMedia(s, r.o.video); await initBg(s); s.localEl.srcObject = s.stream;
       const pc = await newPc(s);
       s.stream.getTracks().forEach((t) => pc.addTrack(t, s.stream));
       await pc.setRemoteDescription({ type: 'offer', sdp: r.o.sdp }); await flush(s);
@@ -296,8 +296,44 @@ export function createRtc(env) {
     s.ui.classList.toggle('vid', on || !s.remoteEl.classList.contains('hidden'));
     s.camBtn && (s.camBtn.classList.toggle('off', !on), (s.camBtn.innerHTML = on ? ic.video : ic.videoOff));
     s.flipBtn && s.flipBtn.classList.toggle('hidden', !on);
+    syncBgBtn(s);
   }
   const videoSender = (s) => s.pc.getSenders().find((x) => x.track && x.track.kind === 'video');
+  // ---- background replacement (client side, see bgfx.js)
+  function syncBgBtn(s) { if (!s.bgBtn) return; s.bgBtn.classList.toggle('hidden', !s.vOn); s.bgBtn.classList.toggle('act', !!s.bgOn); }
+  async function wrapTrack(s, raw) {   // raw camera track -> track to send (with background replaced when switched on)
+    s.camRaw = raw; s.fx = null;
+    if (!s.bgOn) return raw;
+    try { s.bgImg = s.bgImg !== undefined ? s.bgImg : await loadWallpaper(); s.fx = await bgEffect(raw, s.bgImg); return s.fx.track; }
+    catch { s.bgOn = false; syncBgBtn(s); toast('Background removal is not available'); return raw; }
+  }
+  function dropFx(s) { if (s.fx) { s.fx.stop(); s.fx = null; } }
+  async function swapVideo(s, t) {
+    const old = s.stream.getVideoTracks()[0], snd = videoSender(s);
+    if (snd) await snd.replaceTrack(t);
+    if (old && old !== t) s.stream.removeTrack(old);
+    s.stream.addTrack(t); s.localEl.srcObject = s.stream; s.localEl.play().catch(() => {});
+  }
+  async function initBg(s) {           // call started with video already on
+    const cur = s.stream && s.stream.getVideoTracks()[0]; if (!cur) return;
+    s.camRaw = cur;
+    if (!s.bgOn) return;
+    try { s.bgImg = await loadWallpaper(); s.fx = await bgEffect(cur, s.bgImg); await swapVideo(s, s.fx.track); }
+    catch { s.bgOn = false; dropFx(s); syncBgBtn(s); toast('Background removal is not available'); }
+  }
+  async function toggleBg(s) {
+    if (s.vBusy || s.ended || !s.vOn) return;
+    s.vBusy = true; const want = !s.bgOn;
+    try {
+      if (want) {
+        toast('Preparing background…', 2500);
+        if (s.bgImg === undefined) s.bgImg = await loadWallpaper(); else if (s.fx === null) s.bgImg = await loadWallpaper();
+        const fx = await bgEffect(s.camRaw, s.bgImg); s.fx = fx; await swapVideo(s, fx.track);
+      } else { const fx = s.fx; await swapVideo(s, s.camRaw); if (fx) fx.stop(); s.fx = null; }
+      s.bgOn = want;
+    } catch { toast('Background removal is not available'); }
+    syncBgBtn(s); s.vBusy = false;
+  }
   async function openCamera(s, facing) {
     const isTouchDev = navigator.maxTouchPoints > 0;
     const v = isTouchDev ? { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } : { width: { ideal: 1280 }, height: { ideal: 720 } };
@@ -310,7 +346,7 @@ export function createRtc(env) {
     try {
       if (!s.vOn) {
         s.facing = s.facing || 'user';
-        const t = await openCamera(s, s.facing);
+        const t = await wrapTrack(s, await openCamera(s, s.facing));
         s.extra = (s.extra || []).concat(t); s.vtrack = t;
         s.stream.addTrack(t);
         s.pc.addTrack(t, s.stream);
@@ -320,6 +356,7 @@ export function createRtc(env) {
         sig(s.conv, s.sid, { op: 'vid', on: true });
       } else {
         const snd = videoSender(s);
+        dropFx(s); if (s.camRaw) { s.camRaw.stop(); s.camRaw = null; }
         s.stream.getVideoTracks().forEach((t) => { s.stream.removeTrack(t); t.stop(); });
         if (snd) { try { s.pc.removeTrack(snd); } catch {} }
         setLocalVideoUI(s, false);
@@ -342,9 +379,11 @@ export function createRtc(env) {
         const i = Math.max(0, cams.findIndex((d) => old && old.getSettings && d.deviceId === old.getSettings().deviceId));
         t = (await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: cams[(i + 1) % cams.length].deviceId } } })).getVideoTracks()[0];
       }
+      const oldRaw = s.camRaw; dropFx(s); t = await wrapTrack(s, t);
       const snd = videoSender(s);
       if (snd) await snd.replaceTrack(t);
       if (old) { s.stream.removeTrack(old); old.stop(); }
+      if (oldRaw) oldRaw.stop();
       s.stream.addTrack(t); s.extra = (s.extra || []).concat(t);
       s.localEl.srcObject = s.stream;
       s.localEl.classList.toggle('env', s.facing === 'environment');
@@ -357,9 +396,15 @@ export function createRtc(env) {
     if (!s || s.ended) return;
     s.ended = true;
     if (cur === s) cur = null;
+    if (s.kind === 'call' && env.callLog && !s.logged) {   // chat history entry: duration, or what happened
+      s.logged = true;
+      const res = s.connected ? 'done' : s.role === 'caller' ? ({ 'They are busy': 'busy', Declined: 'declined', 'No answer': 'noanswer', 'Call ended': 'cancelled' }[msg] || null) : null;
+      if (res) env.callLog({ conv: s.conv, dir: s.role === 'caller' ? 'out' : 'in', video: !!(s.video || s.vOn), res, dur: s.connected ? Math.round((Date.now() - s.t0) / 1000) : 0 });
+    }
     if (s.resolve) s.resolve(!!s.sentOk);
     clearTimeout(s.timer); clearTimeout(s.dtimer); clearInterval(s.tick);
     if (tell) sig(s.conv, s.sid, why ? { op: 'bye', why } : { op: 'bye' });
+    dropFx(s); if (s.camRaw) { try { s.camRaw.stop(); } catch {} }
     if (s.stream) s.stream.getTracks().forEach((t) => t.stop());
     if (s.raw) s.raw.getTracks().forEach((t) => t.stop());
     if (s.extra) s.extra.forEach((t) => t.stop());
@@ -381,16 +426,16 @@ export function createRtc(env) {
     try { navigator.vibrate && navigator.vibrate(0); } catch {}
     ring = null;
   }
-  function dismissRing(msg) { clearRing(); msg && toast(msg, 3500); }
+  function dismissRing(msg, res) { const r = ring; clearRing(); if (r && r.kind === 'call' && res && env.callLog) env.callLog({ conv: r.conv, dir: 'in', video: !!(r.o && r.o.video), res }); msg && toast(msg, 3500); }
   function ringUI(r, title, sub, onAccept) {
     const ui = h('div', { class: 'ringing' },
       h('div', { class: 'ring-card' },
         h('div', { class: 'ring-title' }, title), h('div', { class: 'ring-sub' }, sub),
         h('div', { class: 'ring-btns' },
-          h('button', { class: 'cbtn red' + (r.kind === 'file' ? ' x' : ''), 'aria-label': 'Decline', html: r.kind === 'file' ? ic.close : ic.phone, onclick: () => { const x = ring; clearRing(); if (x) sig(x.conv, x.sid, { op: 'bye', why: 'declined' }, true); } }),
+          h('button', { class: 'cbtn red' + (r.kind === 'file' ? ' x' : ''), 'aria-label': 'Decline', html: r.kind === 'file' ? ic.close : ic.phone, onclick: () => { const x = ring; clearRing(); if (x) { sig(x.conv, x.sid, { op: 'bye', why: 'declined' }, true); if (x.kind === 'call' && env.callLog) env.callLog({ conv: x.conv, dir: 'in', video: !!(x.o && x.o.video), res: 'declined' }); } } }),
           h('button', { class: 'cbtn green', 'aria-label': 'Accept', html: r.kind === 'file' ? ic.check : r.o.video ? ic.video : ic.phone, onclick: onAccept }))));
     document.body.append(ui); r.ui = ui;
-    r.to = setTimeout(() => dismissRing(r.kind === 'call' ? 'Missed call' : null), 45000);
+    r.to = setTimeout(() => dismissRing(r.kind === 'call' ? 'Missed call' : null, r.kind === 'call' ? 'missed' : null), 45000);
     try {
       ringCtx = new (window.AudioContext || window.webkitAudioContext)();
       const tone = (f, at, len) => { const o = ringCtx.createOscillator(), g = ringCtx.createGain(); o.type = r.kind === 'file' ? 'triangle' : 'sine'; o.frequency.value = f; g.gain.value = 0.07; o.connect(g); g.connect(ringCtx.destination); o.start(ringCtx.currentTime + at); o.stop(ringCtx.currentTime + at + len); };
@@ -418,10 +463,12 @@ export function createRtc(env) {
     mic.addEventListener('contextmenu', (e) => e.preventDefault());
     const cam = h('button', { class: 'cbtn' + (s.video ? '' : ' off'), 'aria-label': 'Camera on/off', html: s.video ? ic.video : ic.videoOff, onclick: (e) => { toggleVideo(s); } });
     const flip = h('button', { class: 'cbtn' + (s.video ? '' : ' hidden'), 'aria-label': 'Switch camera', html: ic.flip, onclick: (e) => { flipCamera(s); } });
-    s.camBtn = cam; s.flipBtn = flip; s.vOn = !!s.video; s.facing = 'user';
+    const bgb = h('button', { class: 'cbtn' + (s.video ? '' : ' hidden'), 'aria-label': 'Replace background', html: ic.wallpaper, onclick: () => toggleBg(s) });
+    s.bgOn = !!(env.bgDefault && env.bgDefault());
+    s.camBtn = cam; s.flipBtn = flip; s.bgBtn = bgb; s.vOn = !!s.video; s.facing = 'user'; syncBgBtn(s);
     s.ui = h('div', { class: 'call' + (s.video ? ' vid' : '') }, h('div', { class: 'call-win' }, remoteEl, localEl,
       h('div', { class: 'call-top' }, h('div', { class: 'call-name' }, env.name(s.conv)), st, dg),
-      h('div', { class: 'call-btns' }, mic, cam, flip, h('button', { class: 'cbtn red', 'aria-label': 'Hang up', html: ic.phone, onclick: () => end(s, 'Call ended', true) }))));
+      h('div', { class: 'call-btns' }, mic, cam, flip, bgb, h('button', { class: 'cbtn red', 'aria-label': 'Hang up', html: ic.phone, onclick: () => end(s, 'Call ended', true) }))));
     document.body.append(s.ui);
     s.remoteEl = remoteEl; s.localEl = localEl; s.setStatus = (t) => (st.textContent = t);
     try { navigator.wakeLock && navigator.wakeLock.request('screen').then((w) => { wake = w; }).catch(() => {}); } catch {}
@@ -467,13 +514,14 @@ export function createRtc(env) {
 
   // ---------------------------------------------------------------- presence
   const peek = (conv) => env.send({ t: 'peek', to: conv });
+  const isBusy = (conv) => !!(presence.get(conv) || {}).busy && !!(presence.get(conv) || {}).online;
   const isOnline = (conv) => (env.alwaysOnline && env.alwaysOnline(conv)) || !!(presence.get(conv) || {}).online;
   return {
     supported,
-    startCall, sendFile, peek, isOnline,
+    startCall, sendFile, peek, isOnline, isBusy,
     busy: () => !!(cur || ring),
     onSignal: (m) => { chain = chain.then(() => handle(m)).catch(() => {}); },
-    onPresence: (m) => { if (m && typeof m.conv === 'string') { presence.set(m.conv, { online: !!m.online, at: Date.now() }); env.changed(); } },
+    onPresence: (m) => { if (m && typeof m.conv === 'string') { presence.set(m.conv, { online: !!m.online, busy: !!m.busy, at: Date.now() }); env.changed(); } },
     reset: () => { presence.clear(); env.changed(); },
   };
 }

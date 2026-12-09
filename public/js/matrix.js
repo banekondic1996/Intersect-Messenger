@@ -7,7 +7,7 @@ const FILTER = JSON.stringify({
   room: {
     timeline: { limit: 40, types: ['m.room.message', 'm.room.encrypted', 'org.intersect.ctrl', 'org.matrix.msc3381.poll.start', 'org.matrix.msc3381.poll.response', 'm.poll.start', 'm.poll.response'] },
     state: { lazy_load_members: true, types: ['m.room.member'] },
-    ephemeral: { types: [] }, account_data: { types: [] },
+    ephemeral: { types: ['m.typing', 'm.receipt'] }, account_data: { types: [] },
   },
   presence: { types: [] }, account_data: { types: [] },
 });
@@ -90,6 +90,14 @@ export function createMatrix({ load, save }) {
       await req('DELETE', `/_matrix/client/v3/devices/${enc(id)}`, { auth: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password, session: e.data.session } });
     }
   }
+  const myProfile = () => req('GET', `/_matrix/client/v3/profile/${enc(st.userId)}`);
+  const setDisplayName = (name) => req('PUT', `/_matrix/client/v3/profile/${enc(st.userId)}/displayname`, { displayname: name });
+  const typing = (roomId, on) => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/typing/${enc(st.userId)}`, on ? { typing: true, timeout: 6000 } : { typing: false });
+  const receipt = (roomId, eventId, priv) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/receipt/${priv ? 'm.read.private' : 'm.read'}/${enc(eventId)}`, {});
+  const ignored = () => req('GET', `/_matrix/client/v3/user/${enc(st.userId)}/account_data/m.ignored_user_list`).then((r) => Object.keys(r.ignored_users || {})).catch((e) => (e && e.status === 404 ? [] : Promise.reject(e)));
+  const setIgnored = (list) => req('PUT', `/_matrix/client/v3/user/${enc(st.userId)}/account_data/m.ignored_user_list`, { ignored_users: Object.fromEntries(list.map((u) => [u, {}])) });
+  const presence = (userId) => req('GET', `/_matrix/client/v3/presence/${enc(userId)}/status`);
+  const setPresence = (p) => req('PUT', `/_matrix/client/v3/presence/${enc(st.userId)}/status`, { presence: p });
   const send = (roomId, type, content, txn) => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/send/${enc(type)}/${enc(txn)}`, content).then((r) => r.event_id);
 
   // ---- media
@@ -132,5 +140,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, logout, discover, createDm, join, leave, members, profile, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
+  return { init, account, login, logout, discover, createDm, join, leave, members, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }

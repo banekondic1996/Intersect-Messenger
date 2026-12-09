@@ -1,9 +1,9 @@
 // Service worker: offline app shell + Web Push (payload-less pushes, so the push service never sees content).
 // Push works while the app is closed / swiped away: the browser wakes this worker, not the page.
-const VERSION = 'v27';
+const VERSION = 'v32';
 const SHELL = [
   '/', '/index.html', '/style.css', '/manifest.webmanifest',
-  '/js/app.js', '/js/ui.js', '/js/db.js', '/js/api.js', '/js/crypto.js', '/js/media.js', '/js/vkb.js', '/js/rtc.js', '/js/matrix.js', '/js/vendor/qrcode.mjs',
+  '/js/app.js', '/js/ui.js', '/js/db.js', '/js/api.js', '/js/crypto.js', '/js/media.js', '/js/vkb.js', '/js/rtc.js', '/js/matrix.js', '/js/vendor/qrcode.mjs', '/js/cycle.js', '/js/bgfx.js',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',
 ];
 
