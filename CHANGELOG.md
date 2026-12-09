@@ -2,7 +2,6 @@
 Version 28:
 -Added the menstrual calendar, with the 🩸 button, phase colours, status text and the "Share menstrual state" emoji.
 -Removed Google login from the app, the server and the docs.
--First attempt at the first-tap-after-swipe problem: leaving the chat on swipe now happens immediately.
 
 Version 29:
 -Added the "Hidden options" switch, which controls whether the menstrual calendar shows in Settings.
@@ -46,7 +45,6 @@ Version 35:
 Version 36:
 -A muted Matrix chat shows "Muted" under the name.
 -Added a "Blocked users" list with Unblock.
--Second attempt at the first-tap-after-swipe problem: once a horizontal swipe is recognised, the browser's own scrolling is cancelled.
 -Added the PIN screen lock. It locks when the app is minimised or started fresh and encrypts the chat password keys with your PIN.
 
 Version 37:
