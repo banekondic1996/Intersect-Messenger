@@ -140,7 +140,6 @@ Version 52:
 -Fixed an issue where logging in as a different user showed the previous user's chats. The app now wipes the previous user's local data first.\
 
 Version 53:
--The app now handles the Android Back button itself. It closes a window first, then a chat, and finally minimizes the app.
 -Matrix invitations:
   -The password field is now clearly marked as optional.
   -The actual error is shown if joining fails.
