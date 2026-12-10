@@ -16,7 +16,9 @@ to send text as image, so AI has to OCR it and use CPU to do it, so at least it 
 As for chat encryption, both can users reach agreement on password in person so password can't be collected on first exchange like other services. </br>
 Yes Matrix is encrypted, but how can i know first key exchange is not collected (i cant!) </br>
 Either way, this app still doesn't have native client and Gemini can see the screen if it want's on Android. </br>
-P2P is enabled by default in settings for image/files sending, so chat with people you trust won't abuse your IP
+P2P is enabled by default in settings for image/files sending, so chat with people you trust won't abuse your IP. </br>
+As for Android app, if you login via Matrix, to have calls, you need to login into Intersect server that's hosted on Cloudflare (you can host it). </br>
+When yo do login and if P2P is enabled, the Cloudflare TURN is also used for file transfer, so you don't use Matrix server bandwidth limits (not added yet). 
 
 
 ## The App: 
