@@ -92,5 +92,60 @@ Version 45:
 -Photos and videos in a chat can no longer be dragged out on PC.
 -Links and message bubbles can no longer be dragged either.
 -Dragging and dropping files from your computer into a chat works as before.
+
+ Version 46:
+-First Android app: the app is now wrapped with Capacitor, with a native layer for notifications, call audio routing, gallery saving and background connection.
+-A launch screen offers "Login via Intersect" or "Login via Matrix".
+-Intersect login asks for a server address, and the app connects to that server.
+-Matrix works without an Intersect server.
+-The Worker now sends the CORS headers required by the app.
+-Native "New message" notifications (without message text) appear while the app is in the background.
+-The call screen has an audio output button for phone, speaker or Bluetooth.
+-New setting: "Save photos and videos to gallery".
+-Added a GitHub Actions workflow and `ANDROID.md` for building the APK.\
+
+Version 47:
+-The Push notifications row is hidden in the Android app.
+-Logging in to Intersect from Settings now closes the open settings window.\
+
+Version 48:
+-The "Intersect account" row appears only in the Android app, for Matrix-only users.
+-No server address is stored until you enter one, and it is kept only after a successful login.
+-The build now copies the web files directly into the APK, fixing the "Webpage not available" error.\
+
+Version 49:
+-The launcher icon is now the Intersect icon.
+-Blank-screen error reports now show what failed.\
+
+Version 50:
+-Fixed `C.registerPlugin is not a function`, which prevented the app from starting.\
+
+Version 51:
+-Fixed the false "Intersect did not start" message appearing while the PIN screen is up.
+-With Screen lock enabled, the app is hidden in the task switcher and covered while in the background.
+-An incoming call while the app is in the background now raises a full-screen alert, can appear over the lock screen and can ring.
+-Matrix-only users who press the call button are now told to log in to an Intersect server first.\
+
+Version 52:
+-Matrix one-to-one chats can now send images directly between devices when Direct transfer is enabled and you're logged in to an Intersect server. If the other person doesn't respond within 7 seconds, the images are sent through the homeserver instead.
+-All "Log in" labels now say "Login".
+-Matrix login now has a "Login SSO" button next to "Login".
+-New Settings switch: "Receive messages and calls in the background".
+-Pressing Back from a chat reopened after minimizing now leaves the app.
+-Account list:
+  -Hold your profile picture to open it, or use the profile icon next to the keyboard button on the login screens.
+  -Selecting an account asks for the password again.
+  -Hold an account to remove it from the list.
+  -"Add new account" is now at the bottom.
+-Fixed an issue where logging in as a different user showed the previous user's chats. The app now wipes the previous user's local data first.\
+
+Version 53:
+-The app now handles the Android Back button itself. It closes a window first, then a chat, and finally minimizes the app.
+-Matrix invitations:
+  -The password field is now clearly marked as optional.
+  -The actual error is shown if joining fails.
+  -Problems occurring after a successful join no longer show as "Could not join".
+  -The join request now names the inviter's server.
+-The background connection now uses a hidden notification channel, so "Connected" should never appear. The "Hide notification" button has been removed.
   
 </pre>
