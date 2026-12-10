@@ -1,4 +1,4 @@
-# <img width="48" height="48" alt="icon-48" src="https://github.com/user-attachments/assets/e81c1df6-8b89-4247-ac2e-3556e5c39ff3" /> Intersect Messenger (version 38)
+# <img width="48" height="48" alt="icon-48" src="https://github.com/user-attachments/assets/e81c1df6-8b89-4247-ac2e-3556e5c39ff3" /> Intersect Messenger
 
 Private chat PWA web app (self hosted with Matrix protocol support)</br>
 Uses less then 100Mb of ram on PC compared to 1GB that Viber uses</br>
