@@ -39,6 +39,53 @@ import java.util.List;
 public class IntersectNativePlugin extends Plugin {
     private static final String MSG_CHANNEL = "messages";
 
+    private static IntersectNativePlugin inst;
+    private static String pendingLink;
+
+    @Override
+    public void load() { inst = this; }
+
+    /** Called by MainActivity when the app is opened through intersect-messenger://sso?loginToken=... (Matrix SSO login). */
+    static void deliver(String url) {
+        if (inst != null) { JSObject o = new JSObject(); o.put("url", url); inst.notifyListeners("sso", o, true); }
+        else pendingLink = url;
+    }
+
+    @PluginMethod
+    public void pendingSso(PluginCall call) {
+        JSObject o = new JSObject();
+        o.put("url", pendingLink == null ? "" : pendingLink);
+        pendingLink = null;
+        call.resolve(o);
+    }
+
+    @PluginMethod
+    public void openUrl(PluginCall call) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(call.getString("url", "")));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx().startActivity(i);
+            call.resolve();
+        } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
+    }
+
+    /** Back pressed in the chat list after the app was reopened: leave the app instead of walking back through the history. */
+    @PluginMethod
+    public void exitApp(PluginCall call) {
+        call.resolve();
+        getActivity().runOnUiThread(() -> getActivity().moveTaskToBack(true));
+    }
+
+    /** Opens the system settings of the "Connection" notification so the user can hide it (the background service keeps running). */
+    @PluginMethod
+    public void openConnectionSettings(PluginCall call) {
+        Intent i = new Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx().getPackageName())
+            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, KeepAliveService.CHANNEL)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try { ctx().startActivity(i); call.resolve(); } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
+    }
+
     private Context ctx() { return getContext(); }
     private AudioManager audio() { return (AudioManager) ctx().getSystemService(Context.AUDIO_SERVICE); }
 

@@ -66,6 +66,19 @@ export function createMatrix({ load, save }) {
     await save(st);
     return account();
   }
+  // Single sign-on (Google etc. on the homeserver's own page): returns the page to open, then loginToken() finishes it
+  async function ssoStart(hsInput, redirect) {
+    const hs = await discover(String(hsInput || '').trim());
+    const flows = await req('GET', '/_matrix/client/v3/login', undefined, { auth: false, hs });
+    if (!(flows.flows || []).some((f) => f.type === 'm.login.sso')) throw new MxError(0, 'nosso', 'This homeserver does not offer single sign-on.');
+    return { hs, url: `${hs}/_matrix/client/v3/login/sso/redirect?redirectUrl=${encodeURIComponent(redirect)}` };
+  }
+  async function loginToken(hs, token) {
+    const r = await req('POST', '/_matrix/client/v3/login', { type: 'm.login.token', token, initial_device_display_name: 'Intersect' }, { auth: false, hs });
+    st = { hs: (r.well_known && r.well_known['m.homeserver'] && r.well_known['m.homeserver'].base_url || hs).replace(/\/+$/, ''), userId: r.user_id, token: r.access_token, since: null };
+    await save(st);
+    return account();
+  }
   async function logout() {
     stop();
     if (st) { try { await req('POST', '/_matrix/client/v3/logout', {}); } catch {} }
@@ -74,7 +87,7 @@ export function createMatrix({ load, save }) {
 
   // ---- rooms
   const createDm = (userId) => req('POST', '/_matrix/client/v3/createRoom', { is_direct: true, invite: [userId], preset: 'trusted_private_chat', visibility: 'private' }).then((r) => r.room_id);
-  const join = (roomId) => req('POST', `/_matrix/client/v3/join/${enc(roomId)}`, {});
+  const join = (roomId, via = []) => { const servers = [...new Set([...via, roomId.split(':').slice(1).join(':')].filter(Boolean))]; return req('POST', `/_matrix/client/v3/join/${enc(roomId)}${servers.length ? '?' + servers.map((s) => 'server_name=' + encodeURIComponent(s)).join('&') : ''}`, {}); };
   const leave = (roomId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/leave`, {}).then(() => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/forget`, {}).catch(() => {}));
   const members = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/joined_members`).then((r) => r.joined || {});
   const roomAvatar = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/state/m.room.avatar`).then((r) => r && r.url).catch(() => null);
@@ -148,5 +161,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
+  return { init, account, login, ssoStart, loginToken, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }

@@ -41,8 +41,30 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(IntersectNativePlugin.class);
         super.onCreate(savedInstanceState);
         current = this;
+        // Hardware Back: ask the page first (close sheet / chat); only minimize the app when there is nothing left to close
+        getOnBackPressedDispatcher().addCallback(this, new androidx.activity.OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                try {
+                    getBridge().getWebView().evaluateJavascript("(function(){try{return window.__nativeBack?window.__nativeBack():false}catch(e){return false}})()",
+                        v -> { if (!"true".equals(v)) moveTaskToBack(true); });
+                } catch (Exception e) { moveTaskToBack(true); }
+            }
+        });
+        deliverLink(getIntent());
         // a ringing call must be able to show over the lock screen
         if (android.os.Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true); }
+    }
+
+    private void deliverLink(android.content.Intent i) {
+        if (i != null && i.getData() != null && "intersect-messenger".equals(i.getData().getScheme())) IntersectNativePlugin.deliver(i.getData().toString());
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        deliverLink(intent);
     }
 
     @Override

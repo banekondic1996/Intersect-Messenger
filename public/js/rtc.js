@@ -169,7 +169,7 @@ export function createRtc(env) {
 
   // ---------------------------------------------------------------- direct file transfer
   // Resolves true when the file arrived, false when it could not be sent directly (caller may fall back to the normal path).
-  async function sendFile(conv, file, { auto = false, name } = {}) {
+  async function sendFile(conv, file, { auto = false, name, wait } = {}) {
     const fail = (m) => { if (!auto) toast(m); return false; };
     if (!supported) return fail('Direct transfer is not supported in this browser');
     for (let i = 0; cur && cur.kind === 'file' && i < 40; i++) await new Promise((r) => setTimeout(r, 250)); // queue behind a running transfer
@@ -182,7 +182,7 @@ export function createRtc(env) {
     showFile(s, fname, auto ? 'Sending…' : `Waiting for ${env.name(conv)} to accept…`);
     const done = new Promise((r) => { s.resolve = r; });
     await sig(conv, s.sid, { op: 'ft-offer', name: fname, size: file.size, mime: file.type || 'application/octet-stream', auto });
-    s.timer = setTimeout(() => { if (cur === s && !s.pc) end(s, auto ? null : 'No response', true); }, auto ? 12000 : 45000);
+    s.timer = setTimeout(() => { if (cur === s && !s.pc) end(s, auto ? null : 'No response', true); }, wait || (auto ? 12000 : 45000));
     return done;
   }
   function incomingFile(conv, sid, meta) {

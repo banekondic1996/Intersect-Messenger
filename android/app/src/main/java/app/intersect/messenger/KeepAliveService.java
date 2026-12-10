@@ -14,14 +14,16 @@ import android.os.PowerManager;
 
 /** Foreground service: keeps the app process (and so the websocket / Matrix sync) alive in the background, like the website's push. */
 public class KeepAliveService extends Service {
-    static final String CHANNEL = "keepalive";
+    static final String CHANNEL = "keepalive2";
     private PowerManager.WakeLock wake;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "Connection", NotificationManager.IMPORTANCE_MIN);
+            nm.deleteNotificationChannel("keepalive");   // older versions showed a visible "Connected" notification
+            // IMPORTANCE_NONE: the service keeps running but its notification is never shown (message and call notifications use their own channels)
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "Background connection (hidden)", NotificationManager.IMPORTANCE_NONE);
             ch.setDescription("Keeps Intersect connected so messages and calls arrive");
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
