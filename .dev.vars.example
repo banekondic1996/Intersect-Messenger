@@ -1,0 +1,8 @@
+# Secrets requested by the "Deploy to Cloudflare" button (all but SETUP_KEY are optional; leave blank to skip).
+# One long random string, used once to create your owner account on the site, then you can delete it.
+SETUP_KEY=
+# GIF/sticker search (https://klipy.com/developers)
+KLIPY_KEY=
+# Calls / direct transfer relay (Cloudflare dashboard -> Realtime -> TURN)
+TURN_KEY_ID=
+TURN_KEY_API_TOKEN=

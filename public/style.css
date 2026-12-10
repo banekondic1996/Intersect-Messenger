@@ -686,3 +686,7 @@ body.ios-pwa .vkb { padding-bottom: calc(max(8px, env(safe-area-inset-bottom)) +
 }
 
 img, video, canvas, a { -webkit-user-drag: none; user-drag: none; }
+
+.call-btns { position: relative; }
+.route-pop { position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%); min-width: 170px; z-index: 5; }
+.route-pop button.on { color: var(--accent); font-weight: 600; }

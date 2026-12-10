@@ -3,7 +3,8 @@ import { h, $, toast, openSheet, ic, EMOJI, QUICK_REACTIONS, fmtTime, fmtDay, fm
 import * as db from './db.js';
 import * as cy from './cycle.js';
 import * as lock from './lock.js';
-import { api, setCreds, getCreds, setDevice, checkPassword } from './api.js';
+import { api, setCreds, getCreds, setDevice, checkPassword, setBase, getBase } from './api.js';
+import { native, nat } from './native.js';
 import { deriveKeys, normUser, randomPassword, newId, encryptJson, decryptJson, encryptFile, decryptFile, exportKeyB64, importKeyB64, lockBlob, unlockBlob } from './crypto.js';
 import { LIMITS, fmtSize, compressImage, makeAvatar, videoMeta, VoiceRecorder, klipyPick, isKlipyUrl, renderTextImage, getPosition, osmTile } from './media.js';
 import { applyVkb, resetKeyboardFocus, keyboardOpen, hideKeyboard } from './vkb.js';
@@ -14,7 +15,7 @@ const ua = navigator.userAgent;
 const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isAndroid = /Android/.test(ua);
 const isMobile = isIOS || isAndroid;
-const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const standalone = native || matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 if (isIOS && standalone) document.body.classList.add('ios-pwa');
 const isTouch = matchMedia('(pointer: coarse)').matches;
 const USER_RE = /^[a-z0-9][a-z0-9_.-]{2,23}$/;
@@ -76,7 +77,7 @@ async function init() {
   let dev = await db.kvGet('deviceId'); // identifies this browser/phone so admin messages reach every admin device
   if (!dev) { dev = newId(); await db.kvSet('deviceId', dev); }
   setDevice(dev);
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if (!native && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; });
   if (window.visualViewport) {
     const vv = window.visualViewport;
@@ -89,7 +90,7 @@ async function init() {
   let hiddenAt = Date.now();
   setInterval(() => { if (S.me && S.settings.cycleShare && document.visibilityState === 'visible') syncCycleName(); }, 1800000);   // new day, new emoji
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') settle();
+    if (document.visibilityState === 'visible') { settle(); if (!S.locked) nat.uncover(); }
     if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); lockNow(); }
     if (document.visibilityState === 'visible' && S.me && S.settings.cycleShare && Date.now() - (window.__cyAt || 0) > 1800000) { window.__cyAt = Date.now(); syncCycleName(); }
     if (document.visibilityState === 'visible' && !getCreds() && S.me && S.me.matrixOnly) flushOutbox();
@@ -114,10 +115,11 @@ async function init() {
   resume();
 }
 async function resume() {
-  if (await lock.getCfg()) { lockOn = true; S.locked = true; lockSeal = Promise.resolve(); await unlockScreen(); }
+  if (await lock.getCfg()) { lockOn = true; nat.privacy(true); S.locked = true; lockSeal = Promise.resolve(); await unlockScreen(); }
   const session = await db.kvGet('session');
   if (session) { setCreds(session); startApp(); }
   else if ((await db.kvGet('mxOnly')) && (await mx.init())) startMatrixOnly();
+  else if (native && !getBase()) showChooser();
   else showLogin();
 }
 
@@ -135,6 +137,61 @@ function showInstallGate() {
     } }, 'Install'),
     h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); resume(); } }, 'Continue in browser'));
   root.replaceChildren(h('div', { class: 'center-screen' }, card));
+}
+
+// ======================================================= app launch (Android app)
+// First screen of the Android app: pick how to log in. Matrix needs no Intersect server at all.
+function showChooser() {
+  const card = h('div', { class: 'card glass' },
+    h('div', { class: 'logo', html: ic.lock }),
+    h('h1', {}, 'Intersect'),
+    h('p', { class: 'sub' }, 'Choose how you want to log in.'),
+    h('button', { class: 'btn', style: { width: '100%', marginBottom: '10px' }, onclick: () => openIntersectServer(() => showLogin()) }, 'Log in via Intersect'),
+    h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => openMatrixLogin(null, { standalone: true }) }, 'Log in via Matrix'));
+  root.replaceChildren(h('div', { class: 'center-screen' }, card));
+}
+// Server address for the Intersect login (the app is not tied to one server)
+const normBase = (v) => { let t = String(v || '').trim().replace(/\/+$/, ''); if (!t) return ''; if (!/^https?:\/\//i.test(t)) t = 'https://' + t; return t.replace(/\/api$/i, ''); };
+function openIntersectServer(done, { keep = true } = {}) {
+  const addr = h('input', { class: 'input', placeholder: 'Server address, e.g. chat.example.workers.dev', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', value: getBase().replace(/^https?:\/\//, '') });
+  const err = h('div', { class: 'err' });
+  const btn = h('button', { class: 'btn', type: 'submit' }, 'Continue');
+  const sh = openSheet('Intersect server', h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = '';
+    const b = normBase(addr.value); if (!b) return (err.textContent = 'Enter the server address.');
+    btn.disabled = true; btn.textContent = 'Checking…';
+    try {
+      const c = await fetch(b + '/api/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+      if (!c || c.app !== 'intersect') throw new Error('That address is not an Intersect server.');
+      if (keep) setBase(b); sh.close(); done && done(b);
+    } catch (ex) { err.textContent = ex.message || 'Could not reach that server.'; btn.disabled = false; btn.textContent = 'Continue'; }
+  } }, h('p', { class: 'muted' }, 'The address of your Intersect server. You log in with your account there.'), addr, err, btn), { center: true });
+  addr.focus();
+}
+// Matrix-only users can add an Intersect account later (chat with Intersect users, GIFs/stickers, TURN server for calls)
+function openIntersectLogin() {
+  // Nothing is contacted or remembered until the user has typed a server; it is only kept once the login succeeds.
+  const prev = getBase();
+  let ok = false;
+  const go = (b) => {
+    if (b) setBase(b);
+    const user = h('input', { class: 'input', placeholder: 'Username', autocomplete: 'username', autocapitalize: 'none' });
+    const pass = h('input', { class: 'input', type: 'password', placeholder: 'Password', autocomplete: 'current-password' });
+    const err = h('div', { class: 'err' }); const btn = h('button', { class: 'btn', type: 'submit' }, 'Log in');
+    const sh = openSheet('Log in to Intersect', h('form', { onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = ''; if (Date.now() < loginUntil) return;
+      if (!user.value.trim() || !pass.value) return (err.textContent = 'Enter username and password.');
+      btn.disabled = true; btn.textContent = 'Deriving keys…';
+      try { await doLogin(user.value, pass.value, null); ok = true; document.querySelectorAll('.sheet-wrap').forEach((n) => n.remove()); toast('Intersect connected'); }
+      catch (ex) {
+        err.textContent = ex.status === 404 ? "That username doesn't exist." : ex.status === 401 || ex.status === 429 ? 'Wrong password.' : 'Could not reach the server.';
+        if (ex.status === 401 || ex.status === 429) loginFails++;
+        if (ex.status === 429 || loginFails >= 2) { const w = Math.max(1, Math.min(10, ex.wait || 10)); loginFails = 0; loginUntil = Date.now() + w * 1000; lockBtn(btn, 'Log in', w); } else { btn.disabled = false; btn.textContent = 'Log in'; }
+      }
+    } }, h('p', { class: 'muted' }, 'Your Matrix chats stay as they are. Intersect adds chats with Intersect users, GIFs and stickers, and the call server.'), user, pass, err, btn), { center: true, onClose: () => { if (!ok) setBase(prev); } });
+    user.focus();
+  };
+  openIntersectServer(go, { keep: false });
 }
 
 // ======================================================= login
@@ -177,7 +234,7 @@ function showLogin(msg = '', setupMode = false) {
   if (!setupMode) {
     // Matrix login works without any Intersect server: your own homeserver does all the work (like Element).
     alt.append(h('div', { class: 'or' }, 'or'));
-    alt.append(h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginBottom: '10px' }, onclick: () => openMatrixLogin(null, { standalone: true }) }, 'Log via Matrix'));
+    alt.append(h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', marginBottom: '10px' }, onclick: () => openMatrixLogin(null, { standalone: true }) }, 'Log in via Matrix'));
   }
   const card = h('div', { class: 'card glass' },
     h('button', { class: 'icon-btn vk-toggle', type: 'button', 'aria-label': 'Private keyboard', title: 'Private on-screen keyboard', html: ic.keyboard, style: { opacity: S.settings.vkb ? 1 : 0.55, background: S.settings.vkb ? 'rgba(var(--accent-rgb),.35)' : '' },
@@ -188,7 +245,8 @@ function showLogin(msg = '', setupMode = false) {
     form,
     !setupMode && alt,
     h('a', { class: 'link', href: '#', onclick: (e) => { e.preventDefault(); showLogin('', !setupMode); } }, setupMode ? 'Back to log in' : 'Owner setup'),
-    !setupMode && h('a', { class: 'link', href: '#', style: { display: 'block', marginTop: '8px' }, onclick: (e) => { e.preventDefault(); openServerSheet(); } }, 'Use another server'));
+    !setupMode && !native && h('a', { class: 'link', href: '#', style: { display: 'block', marginTop: '8px' }, onclick: (e) => { e.preventDefault(); openServerSheet(); } }, 'Use another server'),
+    native && h('a', { class: 'link', href: '#', style: { display: 'block', marginTop: '8px' }, onclick: (e) => { e.preventDefault(); showChooser(); } }, 'Back (server: ' + getBase().replace(/^https?:\/\//, '') + ')'));
   root.replaceChildren(h('div', { class: 'center-screen' }, card));
   user.focus();
 }
@@ -221,7 +279,7 @@ async function doLogin(username, password, setupKey) {
     if (setupKey) await api.setup({ username: u, authToken, setupKey, displayName: u });
     const info = await api.me(); // 404 = no such user, 401 = wrong password: rejected before anything else happens
     const owner = await db.kvGet('cacheOwner');
-    if (owner && owner !== u) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); }
+    if (owner && owner !== u && !String(owner).startsWith('mx:')) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); }
     await db.kvSet('cacheOwner', u);
     await db.kvSet('session', { username: u, authToken });
     if (!info.me.isAdmin) await db.keySet(u, key);
@@ -235,6 +293,7 @@ async function logout(reason = '') {
   if (S.me && S.me.isAdmin && getCreds()) await api.deleteDevice().catch(() => {}); // stop holding messages for this device
   try { const reg = await navigator.serviceWorker.getRegistration(); const sub = reg && (await reg.pushManager.getSubscription()); if (sub && getCreds()) { await api.unsubscribe(sub.endpoint).catch(() => {}); await sub.unsubscribe(); } } catch {}
   if (S.ws) { const w = S.ws; S.ws = null; w.onclose = null; w.close(); }
+  if (native) { nat.keepAlive(false); nat.clearNotifications(); }
   setCreds(null);
   await db.kvDel('session'); await db.kvDel('profile');
   if (!(S.me && S.me.isAdmin)) await db.keysClear(); // admin keys are irreplaceable (passwords aren't stored): keep them; use Export for backup
@@ -289,6 +348,7 @@ async function startMatrixOnly() {
   S.unread = (await db.kvGet('unread')) || {}; S.nick = '';
   mx.myProfile().then(async (p) => { if (p && p.displayname) S.me.displayName = p.displayname; if (p && p.avatar_url) S.me.avatar = await mxLoadOwnAvatar(p.avatar_url); renderSidebar(); }).catch(() => {});
   buildShell(); await mxStart(); renderSidebar(); flushOutbox(); syncCycleBtn(); syncCycleName();
+  if (native) { nat.permissions(); nat.keepAlive(true); }
   applyRetention(); setInterval(applyRetention, 3600000);
   checkShare();
 }
@@ -310,7 +370,7 @@ async function startApp(info) {
   if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); }
   mxStart();
   connectWS(); pullInbox(); flushOutbox(); loadMutes(); applyRetention(); setInterval(applyRetention, 3600000);
-  if (Notification.permission === 'granted') subscribePush().catch(() => {}); else maybePromptNotifications();
+  if (native) { nat.permissions(); nat.keepAlive(true); } else if (Notification.permission === 'granted') subscribePush().catch(() => {}); else maybePromptNotifications();
   checkShare();
 }
 
@@ -1447,7 +1507,7 @@ async function processIncoming(m) {
     const g = cleanId(p.grp);
     if (g && (kind === 'image' || kind === 'video') && Number.isInteger(p.gi) && Number.isInteger(p.gn) && p.gn > 1 && p.gn <= 10 && p.gi >= 0 && p.gi < p.gn) Object.assign(rec, { grp: g, gi: p.gi, gn: p.gn });
     if (m.media) {
-      try { await db.blobSet(rec.id, await decryptFile(key, await api.download(m.conv, m.id), m.id, rec.mime)); }
+      try { const bl = await decryptFile(key, await api.download(m.conv, m.id), m.id, rec.mime); await db.blobSet(rec.id, bl); autoSave(rec, bl); }
       catch (e) {
         if (e.status === 0) return false;                  // offline: retry later, don't ack
         if (e.status === 404) rec.expired = true;          // R2 object aged out (24 h lifecycle)
@@ -1459,7 +1519,7 @@ async function processIncoming(m) {
   await db.msgPut(rec);
   const open = V.conv === m.conv, seen = open && document.visibilityState === 'visible';
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen ? 'in' : null }); V.stick(); }
-  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing(); }
+  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing(); notifyNative(m.conv); }
   renderSidebar();
   return true;
 }
@@ -1469,6 +1529,13 @@ async function processIncoming(m) {
 let sndCtx = null, lastPing = 0;
 const unlockSound = () => { try { sndCtx = sndCtx || new (window.AudioContext || window.webkitAudioContext)(); if (sndCtx.state === 'suspended') sndCtx.resume(); } catch {} };
 ['pointerdown', 'keydown'].forEach((ev) => window.addEventListener(ev, unlockSound, { passive: true }));
+// Android app: a native notification when a message arrives while the app is in the background (no message content, same as the website)
+function notifyNative(conv, tag) { if (native && document.hidden && !isMuted(conv)) nat.notify('Intersect Messenger', 'New message', tag || conv); }
+// Android app: save received photos and videos to the gallery when the setting is on
+function autoSave(rec, blob) {
+  if (!native || !S.settings.autoSave || !blob || !(rec.kind === 'image' || rec.kind === 'video')) return;
+  nat.saveToGallery(blob, rec.name || (rec.kind === 'video' ? 'video.mp4' : 'photo.jpg'));
+}
 function playPing() {
   if (S.settings.sound === false || Date.now() - lastPing < 800) return;
   lastPing = Date.now();
@@ -1480,6 +1547,7 @@ function playPing() {
   } catch {}
 }
 const rtc = createRtc({
+  callBlock: () => (native && S.me && S.me.matrixOnly ? 'You need to log in to an Intersect server to use calls (Settings → Intersect account).' : ''),
   send: (o) => { if (isMx(o.to)) return mxSig(o); const ws = S.ws; if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return true; } return false; },
   keys: async (conv) => { const k = await keysFor(conv); return isMx(conv) ? [...k, await mxCallKey(conv)] : k; },
   alwaysOnline: (conv) => isMx(conv),
@@ -1708,7 +1776,10 @@ function openSettings() {
       h('div', { class: 'sec' }, 'Notifications'),
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Message sound'), h('div', { class: 'muted' }, 'Short sound for new messages while the app is open.')),
         h('button', { class: 'switch' + (s.sound !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.sound !== false), onclick: async () => { s.sound = s.sound === false; await saveSettings(); if (s.sound !== false) playPing(); render(); } }, h('i', {}))),
-      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Push notifications'), h('div', { class: 'muted' }, ('Notification' in window ? Notification.permission : 'unsupported'))), h('button', { class: 'btn ghost', onclick: async () => { await enablePush(); render(); } }, 'Enable')),
+      !native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Push notifications'), h('div', { class: 'muted' }, ('Notification' in window ? Notification.permission : 'unsupported'))), h('button', { class: 'btn ghost', onclick: async () => { await enablePush(); render(); } }, 'Enable')),
+      native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Save photos and videos to gallery'), h('div', { class: 'muted' }, 'Photos and videos you receive are also saved to your phone’s gallery (Pictures/Intersect).')),
+        h('button', { class: 'switch' + (s.autoSave ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.autoSave), onclick: async () => { s.autoSave = !s.autoSave; await saveSettings(); render(); } }, h('i', {}))),
+      native && S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Intersect account'), h('div', { class: 'muted' }, 'Choose your Intersect server, then log in, to chat with Intersect users and use GIFs, stickers and the call server.')), h('button', { class: 'btn ghost', onclick: () => openIntersectLogin() }, 'Log in')),
       rtc.supported && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Remove background during video call'), h('div', { class: 'muted' }, 'Replaces your background with a random wallpaper, processed on this device. You can also switch it on or off with the button in the call.')),
         h('button', { class: 'switch' + (s.bgRemove ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.bgRemove), onclick: async () => { s.bgRemove = !s.bgRemove; await saveSettings(); render(); } }, h('i', {}))),
       !S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, S.me.isAdmin ? 'Mute everything' : 'Mute'), h('button', { class: 'btn ghost', onclick: () => { if (S.me.isAdmin) openMuteAll(); else openMuteSheet(S.me.username); } }, 'Options')),
@@ -1736,7 +1807,7 @@ function openSettings() {
         h('button', { class: 'switch' + (lockOn ? ' on' : ''), role: 'switch', 'aria-checked': String(lockOn), onclick: async () => {
           if (!lockOn) { if (await lockSetup()) render(); return; }
           const k = await verifyPin('Enter PIN to turn off');
-          if (k) { toast('Turning off…'); await lock.unsealAllBlobs(k).catch(() => {}); await lock.clearPin(); lockOn = false; lockKey = null; syncLockBtn(); toast('Screen lock off'); render(); }
+          if (k) { toast('Turning off…'); await lock.unsealAllBlobs(k).catch(() => {}); await lock.clearPin(); lockOn = false; nat.privacy(false); lockKey = null; syncLockBtn(); toast('Screen lock off'); render(); }
         } }, h('i', {}))),
       lockOn && h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, 'Change PIN'), h('button', { class: 'btn ghost', onclick: async () => {
         const old = await verifyPin('Enter current PIN'); if (!old) return; const pin = await askNewPin('New PIN'); if (!pin) return;
@@ -2213,7 +2284,7 @@ async function mxIncoming(roomId, ev, initial) {
     if (g && (kind === 'image' || kind === 'video') && Number.isInteger(p.gi) && Number.isInteger(p.gn) && p.gn > 1 && p.gn <= 10 && p.gi >= 0 && p.gi < p.gn) Object.assign(rec, { grp: g, gi: p.gi, gn: p.gn });
     try {
       const buf = await mx.download(String(p.mxc || ''));
-      await db.blobSet(rec.id, p.enc ? await decryptFile(key, buf, rec.id, rec.mime) : new Blob([buf], { type: rec.mime }));
+      { const bl = p.enc ? await decryptFile(key, buf, rec.id, rec.mime) : new Blob([buf], { type: rec.mime }); await db.blobSet(rec.id, bl); autoSave(rec, bl); }
     } catch { rec.expired = true; }
   } else return;
   await db.msgPut(rec);
@@ -2221,7 +2292,7 @@ async function mxIncoming(roomId, ev, initial) {
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen && !initial ? 'in' : null }); V.stick(); }
   if (!seen && !mine && !initial) {
     S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); if (!isMuted(conv)) playPing();
-    if (!isMuted(conv) && document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
+    if (native) notifyNative(conv, 'mx' + roomId); else if (!isMuted(conv) && document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
   }
 }
 async function mxTransmit(rec) {
@@ -2864,6 +2935,7 @@ function pinPad({ title, sub = '', cancellable = false, check }) {
       cancellable && h('button', { class: 'lk-cancel', type: 'button', onclick: cancel }, 'Cancel'),
       h('div', { class: 'lk-top' }, h('div', { class: 'lk-lock', html: ic.lock }), h('div', { class: 'lk-title' }, title), msg, ind), pad);
     document.addEventListener('keydown', onKey, true);
+    nat.uncover();   // the native privacy cover can go: the lock screen itself is opaque
     document.body.append(el);
   });
 }
@@ -2908,7 +2980,7 @@ function lockNow(manual = false) {
 { const click = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { if (this.type === 'file') window.__pickUntil = Date.now() + 90000; return click.call(this); }; }
 async function lockSetup() {   // toggle on
   const pin = await askNewPin(); if (!pin) return false;
-  lockKey = await lock.setPin(pin); lockOn = true; lock.enableBlobReads(lockKey); syncLockBtn();
+  lockKey = await lock.setPin(pin); lockOn = true; nat.privacy(true); lock.enableBlobReads(lockKey); syncLockBtn();
   const n = await lock.unprotectable();
   toast(n ? `Screen lock on. ${n} older chat key${n > 1 ? 's' : ''} cannot be locked until you enter that chat password again.` : 'Screen lock on', n ? 6000 : 2500);
   return true;
@@ -2953,7 +3025,7 @@ function openPollSheet() {
 }
 
 // ======================================================= about / Matrix sessions / Matrix rooms
-const APP_VERSION = '45';
+const APP_VERSION = '51';
 function openAbout() {
   openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
     h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });

@@ -6,6 +6,7 @@ import { h, ic, toast, fmtDur } from './ui.js';
 import { newId, encryptJson, decryptJson } from './crypto.js';
 import { boostAudio } from './media.js';
 import { bgEffect, loadWallpaper } from './bgfx.js';
+import { native, nat } from './native.js';
 
 export const P2P_MAX = 200 * 1024 * 1024;
 const CHUNK = 16 * 1024, SLICE = 256 * 1024, HIGH = 1 << 20, LOW = 1 << 18;
@@ -129,6 +130,7 @@ export function createRtc(env) {
 
   async function startCall(conv, video) {
     if (!supported) return toast('Calls are not supported in this browser');
+    { const block = env.callBlock && env.callBlock(); if (block) return toast(block, 5000); }
     if (cur || ring) return toast('Finish the current call or transfer first');
     if (!(await env.keys(conv))[0]) return toast('Enter their password first');
     const s = cur = { sid: newId(), conv, kind: 'call', role: 'caller', video };
@@ -146,6 +148,7 @@ export function createRtc(env) {
   function incomingCall(conv, sid, o) {
     ring = { kind: 'call', conv, sid, o: { video: !!o.video, sdp: String(o.sdp || '') } };
     ringUI(ring, `${env.name(conv)} is calling…`, o.video ? 'Video call' : 'Voice call', acceptCall);
+    if (native && document.hidden) nat.incomingCall(env.name(conv));   // full-screen alert so the app comes to the front
   }
   async function acceptCall() {
     const r = ring; if (!r) return;
@@ -396,6 +399,7 @@ export function createRtc(env) {
     if (!s || s.ended) return;
     s.ended = true;
     if (cur === s) cur = null;
+    if (native && s.kind === 'call') nat.callMode(false);
     if (s.kind === 'call' && env.callLog && !s.logged) {   // chat history entry: duration, or what happened
       s.logged = true;
       const res = s.connected ? 'done' : s.role === 'caller' ? ({ 'They are busy': 'busy', Declined: 'declined', 'No answer': 'noanswer', 'Call ended': 'cancelled' }[msg] || null) : null;
@@ -421,6 +425,7 @@ export function createRtc(env) {
   function clearRing() {
     if (!ring) return;
     clearInterval(ring.iv); clearTimeout(ring.to);
+    if (native) nat.callCancel();
     ring.ui && ring.ui.remove();
     try { ringCtx && ringCtx.close(); } catch {} ringCtx = null;
     try { navigator.vibrate && navigator.vibrate(0); } catch {}
@@ -468,10 +473,26 @@ export function createRtc(env) {
     s.camBtn = cam; s.flipBtn = flip; s.bgBtn = bgb; s.vOn = !!s.video; s.facing = 'user'; syncBgBtn(s);
     s.ui = h('div', { class: 'call' + (s.video ? ' vid' : '') }, h('div', { class: 'call-win' }, remoteEl, localEl,
       h('div', { class: 'call-top' }, h('div', { class: 'call-name' }, env.name(s.conv)), st, dg),
-      h('div', { class: 'call-btns' }, mic, cam, flip, bgb, h('button', { class: 'cbtn red', 'aria-label': 'Hang up', html: ic.phone, onclick: () => end(s, 'Call ended', true) }))));
+      h('div', { class: 'call-btns' }, mic, cam, flip, bgb, native && routeBtn(s), h('button', { class: 'cbtn red', 'aria-label': 'Hang up', html: ic.phone, onclick: () => end(s, 'Call ended', true) }))));
     document.body.append(s.ui);
+    if (native && s.kind === 'call') { nat.callMode(true); nat.setRoute(s.video ? 'speaker' : 'earpiece'); }
     s.remoteEl = remoteEl; s.localEl = localEl; s.setStatus = (t) => (st.textContent = t);
     try { navigator.wakeLock && navigator.wakeLock.request('screen').then((w) => { wake = w; }).catch(() => {}); } catch {}
+  }
+  // Android app: choose where the call audio plays (earpiece, speaker, Bluetooth headset if connected). Tap to open the list.
+  function routeBtn(s) {
+    const NAMES = { earpiece: 'Phone', speaker: 'Speaker', bluetooth: 'Bluetooth' };
+    const b = h('button', { class: 'cbtn', 'aria-label': 'Audio output', html: s.video ? ic.speaker : ic.earpiece });
+    let cur_ = s.video ? 'speaker' : 'earpiece';
+    const paint = () => { b.innerHTML = ic[cur_] || ic.speaker; b.title = NAMES[cur_]; };
+    b.onclick = async () => {
+      const info = (await nat.routes()) || { routes: ['earpiece', 'speaker'] };
+      const old = document.querySelector('.route-pop'); if (old) return old.remove();
+      const pop = h('div', { class: 'route-pop pop' }, info.routes.map((r) => h('button', { class: r === cur_ ? 'on' : '', html: `<span>${ic[r] || ''}</span>${NAMES[r] || r}`, onclick: async () => { cur_ = r; await nat.setRoute(r); paint(); pop.remove(); } })));
+      b.parentNode.append(pop);
+      setTimeout(() => { const off = (e) => { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } }; document.addEventListener('pointerdown', off, true); }, 0);
+    };
+    paint(); return b;
   }
   // Tap the call status to see what the connection is really doing (helps pin down one-sided or silent calls).
   async function diag(s, el) {

@@ -1,20 +1,25 @@
 // Thin API client. Credentials: X-User + X-Auth (derived token, never the password).
 let creds = null;
+// Server origin. Empty on the website (same origin). In the Android app the user types the server address.
+let base = '';
+try { base = localStorage.getItem('intersect_base') || ''; } catch {}
+export const setBase = (b) => { base = String(b || '').replace(/\/+$/, ''); try { if (base) localStorage.setItem('intersect_base', base); else localStorage.removeItem('intersect_base'); } catch {} };
+export const getBase = () => base;
 let deviceId = '';
 export const setCreds = (c) => { creds = c; };
 export const getCreds = () => creds;
 export const setDevice = (d) => { deviceId = d; };
 
-export const config = () => fetch('/api/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
+export const config = () => fetch(base + '/api/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
 export const googleLogin = async (credential) => {
-  const r = await fetch('/api/auth/google', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential }) }).catch(() => null);
+  const r = await fetch(base + '/api/auth/google', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential }) }).catch(() => null);
   if (!r) throw new ApiError(0, 'offline');
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new ApiError(r.status, d.error);
   return d;
 };
 // true when authToken is the right password-derived token for this user (used when a Google session has to unlock chats)
-export const checkPassword = (username, authToken) => fetch('/api/me', { headers: { 'X-User': username, 'X-Auth': authToken }, cache: 'no-store' }).then((r) => r.ok).catch(() => false);
+export const checkPassword = (username, authToken) => fetch(base + '/api/me', { headers: { 'X-User': username, 'X-Auth': authToken }, cache: 'no-store' }).then((r) => r.ok).catch(() => false);
 
 export class ApiError extends Error {
   constructor(status, code) { super(code || String(status)); this.status = status; this.code = code; }
@@ -27,7 +32,7 @@ function headers(extra = {}) {
 async function call(method, path, body, opts = {}) {
   let res;
   try {
-    res = await fetch(path, {
+    res = await fetch(base + path, {
       method,
       headers: headers(body && !(body instanceof Blob) ? { 'content-type': 'application/json' } : {}),
       body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
@@ -59,7 +64,7 @@ export const api = {
   changePassword: (authToken) => call('POST', '/api/password', { authToken }),
   pushTest: (delay = 0) => call('POST', '/api/push/test' + (delay ? `?delay=${delay}` : '')),
   rtcIce: () => call('GET', '/api/rtc/ice'),
-  rtcIcePublic: () => fetch('/api/rtc/ice-public', { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error('ice'); return r.json(); }),
+  rtcIcePublic: () => fetch(base + '/api/rtc/ice-public', { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error('ice'); return r.json(); }),
   ack: (ids) => call('POST', '/api/ack', { ids }),
   retract: (id) => call('DELETE', `/api/messages/${id}`),
   subscribe: (sub) => call('POST', '/api/push/subscribe', { sub }),
@@ -68,7 +73,7 @@ export const api = {
   mutes: () => call('GET', '/api/mutes'),
   klipy: (type, action, params) => (getCreds()
     ? call('GET', `/api/klipy/${type}/${action}?${new URLSearchParams(params)}`)
-    : fetch(`/api/klipy-public/${type}/${action}?${new URLSearchParams(params)}`).then(async (r) => { const d = await r.json().catch(() => ({})); if (!r.ok) { const e = new Error(d.error || 'klipy'); e.code = d.error; e.status = r.status; throw e; } return d; })),
+    : fetch(base + `/api/klipy-public/${type}/${action}?${new URLSearchParams(params)}`).then(async (r) => { const d = await r.json().catch(() => ({})); if (!r.ok) { const e = new Error(d.error || 'klipy'); e.code = d.error; e.status = r.status; throw e; } return d; })),
   download: async (conv, id) => {
     const res = await call('GET', `/api/media/${conv}/${id}`, undefined, { raw: true });
     if (!res.ok) throw new ApiError(res.status, 'gone');
@@ -78,7 +83,7 @@ export const api = {
   upload(conv, id, blob, onProgress) {
     return new Promise((resolve, reject) => {
       const x = new XMLHttpRequest();
-      x.open('PUT', `/api/upload/${conv}/${id}`);
+      x.open('PUT', base + `/api/upload/${conv}/${id}`);
       const h = headers();
       for (const k in h) x.setRequestHeader(k, h[k]);
       x.upload.onprogress = (e) => e.lengthComputable && onProgress && onProgress(e.loaded / e.total);
@@ -88,7 +93,8 @@ export const api = {
     });
   },
   wsUrl() {
-    const p = location.protocol === 'https:' ? 'wss' : 'ws';
-    return `${p}://${location.host}/api/ws?u=${encodeURIComponent(creds.username)}&a=${creds.authToken}&st=${encodeURIComponent(api.statusHint || 'auto')}`;
+    const o = base ? new URL(base) : location;
+    const p = o.protocol === 'https:' ? 'wss' : 'ws';
+    return `${p}://${o.host}/api/ws?u=${encodeURIComponent(creds.username)}&a=${creds.authToken}&st=${encodeURIComponent(api.statusHint || 'auto')}`;
   },
 };

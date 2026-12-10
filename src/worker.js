@@ -577,11 +577,20 @@ export default {
     let env = env0;
     if (url.pathname.startsWith('/api/')) { try { await ensureReady(env0); env = withKeys(env0); } catch (e) { return json({ error: 'init', detail: String(e && e.message || e) }, 500); } }
     if (url.pathname.startsWith('/api/')) {
+      // The Android app is served from its own origin (https://localhost), so the API must allow cross-origin calls.
+      // Auth is by header (never cookies), so '*' exposes nothing a page without the credentials could use.
+      const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'content-type, x-user, x-auth, x-device', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Max-Age': '86400' };
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      let res;
       try {
-        return await handleApi(request, env, ctx);
+        res = await handleApi(request, env, ctx);
       } catch (e) {
-        return json({ error: 'server', detail: String(e && e.message || e) }, 500);
+        res = json({ error: 'server', detail: String(e && e.message || e) }, 500);
       }
+      if (res.status === 101 || res.headers.get('Access-Control-Allow-Origin')) return res; // websocket upgrade / already has CORS
+      res = new Response(res.body, res);
+      for (const k in CORS) res.headers.set(k, CORS[k]);
+      return res;
     }
     return env.ASSETS.fetch(request);
   },

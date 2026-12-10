@@ -9,9 +9,13 @@
     "db:init": "wrangler d1 execute intersect --remote --file=schema.sql",
     "db:init:local": "wrangler d1 execute intersect --local --file=schema.sql",
     "vapid": "node scripts/gen-vapid.mjs",
-    "schema": "node scripts/gen-schema.mjs"
+    "schema": "node scripts/gen-schema.mjs",
+    "android:sync": "cap sync android"
   },
   "devDependencies": {
-    "wrangler": "^4.0.0"
+    "wrangler": "^4.0.0",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/android": "^7.0.0"
   }
 }
