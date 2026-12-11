@@ -695,3 +695,5 @@ img, video, canvas, a { -webkit-user-drag: none; user-drag: none; }
 .acc-row { display: flex; align-items: center; user-select: none; -webkit-user-select: none; }
 
 input[type=range] { touch-action: pan-y; }   /* scrolling the page must not move the slider */
+
+.fcm-opt { margin: 8px 0; } .fcm-opt summary { cursor: pointer; font-size: 13px; color: var(--text-dim, #888); } .fcm-opt textarea { width: 100%; resize: vertical; font: 12px monospace; margin-top: 6px; }

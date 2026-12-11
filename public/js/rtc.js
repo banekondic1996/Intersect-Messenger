@@ -23,10 +23,10 @@ export function createRtc(env) {
   let icePromise = null, iceAt = 0, wake = null;
 
   // ---------------------------------------------------------------- signaling
-  async function sig(conv, sid, obj, echo = false) {
+  async function sig(conv, sid, obj, echo = false, ring = false) {
     const key = (await env.keys(conv))[0];
     if (!key) return false;
-    return env.send({ t: 'sig', to: conv, sid, d: await encryptJson(key, obj, sid), echo });
+    return env.send({ t: 'sig', to: conv, sid, d: await encryptJson(key, obj, sid), echo, ...(ring ? { ring: true } : {}) });
   }
   function ice() {
     if (!icePromise || Date.now() - iceAt > 30 * 60e3) {
@@ -140,7 +140,7 @@ export function createRtc(env) {
       const pc = await newPc(s);
       s.stream.getTracks().forEach((t) => pc.addTrack(t, s.stream));
       await pc.setLocalDescription(await pc.createOffer());
-      await sig(conv, s.sid, { op: 'offer', video: !!video, sdp: pc.localDescription.sdp });
+      await sig(conv, s.sid, { op: 'offer', video: !!video, sdp: pc.localDescription.sdp }, false, true);   // ring: wakes a closed Android app (Firebase)
       s.timer = setTimeout(() => { if (cur === s && !s.connected) end(s, 'No answer', true, 'noanswer'); }, 45000);
     } catch (e) { end(s, permMsg(e), true); }
   }

@@ -67,6 +67,10 @@ export function createMatrix({ load, save }) {
     return account();
   }
   // Single sign-on (Google etc. on the homeserver's own page): returns the page to open, then loginToken() finishes it
+  // Matrix push: the homeserver tells our gateway (the Intersect server) about new events, which wakes the phone through Firebase
+  const setPusher = (pushkey, url, appId = 'app.intersect.messenger') => req('POST', '/_matrix/client/v3/pushers/set', { kind: 'http', app_id: appId, app_display_name: 'Intersect Messenger', device_display_name: 'Android', pushkey, lang: 'en', data: { url, format: 'event_id_only' }, append: false });
+  const removePusher = (pushkey, appId) => req('POST', '/_matrix/client/v3/pushers/set', { kind: null, app_id: appId, pushkey });
+  const pollInfo = () => (st ? { hs: st.hs, token: st.token } : null);
   async function ssoStart(hsInput, redirect) {
     const hs = await discover(String(hsInput || '').trim());
     const flows = await req('GET', '/_matrix/client/v3/login', undefined, { auth: false, hs });
@@ -161,5 +165,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, ssoStart, loginToken, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
+  return { init, account, login, setPusher, removePusher, pollInfo, ssoStart, loginToken, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }

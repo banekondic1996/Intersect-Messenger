@@ -3,7 +3,7 @@ import { h, $, toast, openSheet, ic, EMOJI, QUICK_REACTIONS, fmtTime, fmtDay, fm
 import * as db from './db.js';
 import * as cy from './cycle.js';
 import * as lock from './lock.js';
-import { api, setCreds, getCreds, setDevice, checkPassword, setBase, getBase } from './api.js';
+import { api, setCreds, getCreds, setDevice, getDevice, checkPassword, setBase, getBase } from './api.js';
 import { native, nat } from './native.js';
 import { deriveKeys, normUser, randomPassword, newId, encryptJson, decryptJson, encryptFile, decryptFile, exportKeyB64, importKeyB64, lockBlob, unlockBlob } from './crypto.js';
 import { LIMITS, fmtSize, compressImage, makeAvatar, videoMeta, VoiceRecorder, klipyPick, isKlipyUrl, renderTextImage, getPosition, osmTile } from './media.js';
@@ -93,11 +93,11 @@ async function init() {
     if (document.visibilityState === 'visible') { settle(); if (!S.locked) nat.uncover(); }
     if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); lockNow(); }
     if (document.visibilityState === 'visible' && S.me && S.settings.cycleShare && Date.now() - (window.__cyAt || 0) > 1800000) { window.__cyAt = Date.now(); syncCycleName(); }
-    if (document.visibilityState === 'visible' && !getCreds() && S.me && S.me.matrixOnly) flushOutbox();
+    if (document.visibilityState === 'visible' && S.me && S.me.matrixOnly) flushOutbox();
     if (document.visibilityState === 'visible' && getCreds()) { if (Date.now() - hiddenAt > 20000 && S.ws && !document.querySelector('.call')) { const old = S.ws; S.ws = null; try { old.close(); } catch {} } connectWS(); pullInbox(); flushOutbox(); if (S.conv) markRead(S.conv); if (Date.now() - lastProfiles > 300000) { lastProfiles = Date.now(); refreshProfiles(); } }
   });
   window.addEventListener('online', () => { connectWS(); pullInbox(); flushOutbox(); });
-  setInterval(() => { if (S.me && S.me.matrixOnly && !getCreds()) flushOutbox(); }, 20000); // retry Matrix messages that were queued while offline
+  setInterval(() => { if (S.me && S.me.matrixOnly) flushOutbox(); }, 20000); // retry Matrix messages that were queued while offline
   // Request budget: the live socket tells us when something new arrived, so polling is only a safety net (5 min while the
   // socket is up, 30 s only while it is down). Presence arrives by push, so no periodic peeks.
   setInterval(() => { if (getCreds() && document.visibilityState === 'visible') { const live = S.ws && S.ws.readyState === 1; if (!live || Date.now() - lastPull > 300000) pullInbox(); } }, 30000);
@@ -252,13 +252,13 @@ function openIntersectLogin() {
       e.preventDefault(); err.textContent = ''; if (Date.now() < loginUntil) return;
       if (!user.value.trim() || !pass.value) return (err.textContent = 'Enter username and password.');
       btn.disabled = true; btn.textContent = 'Deriving keys…';
-      try { await doLogin(user.value, pass.value, null, { keepMatrix: true }); ok = true; document.querySelectorAll('.sheet-wrap').forEach((n) => n.remove()); toast('Intersect connected'); }
+      try { await attachIntersect(user.value, pass.value); ok = true; if (native) nativeBoot(); document.querySelectorAll('.sheet-wrap').forEach((n) => n.remove()); toast('Intersect connected'); }
       catch (ex) {
         err.textContent = ex.status === 404 ? "That username doesn't exist." : ex.status === 401 || ex.status === 429 ? 'Wrong password.' : 'Could not reach the server.';
         if (ex.status === 401 || ex.status === 429) loginFails++;
         if (ex.status === 429 || loginFails >= 2) { const w = Math.max(1, Math.min(10, ex.wait || 10)); loginFails = 0; loginUntil = Date.now() + w * 1000; lockBtn(btn, 'Login', w); } else { btn.disabled = false; btn.textContent = 'Login'; }
       }
-    } }, h('p', { class: 'muted' }, 'Your Matrix chats stay as they are. Intersect adds chats with Intersect users, GIFs and stickers, and the call server.'), user, pass, err, btn), { center: true, onClose: () => { if (!ok) setBase(prev); } });
+    } }, h('p', { class: 'muted' }, 'Your inbox stays on Matrix. This account only adds calls, GIFs and stickers, and notifications.'), user, pass, err, btn), { center: true, onClose: () => { if (!ok) setBase(prev); } });
     user.focus();
   };
   openIntersectServer(go, { keep: false });
@@ -287,7 +287,7 @@ function showLogin(msg = '', setupMode = false) {
       if (!user.value.trim() || !pass.value) return (err.textContent = 'Enter username and password.');
       if (setupMode && pass.value.length < 8) return (err.textContent = 'Owner password needs at least 8 characters.');
       btn.disabled = true; btn.textContent = 'Deriving keys…';
-      try { await doLogin(user.value, pass.value, setupMode ? setup.value : null); }
+      try { await doLogin(user.value, pass.value, setupMode ? setup.value : null, {}); }
       catch (ex) {
         err.textContent = ex.status === 404 ? "That username doesn't exist." : ex.status === 401 || (ex.status === 429 && ex.code !== 'locked') ? 'Wrong password.' : ex.status === 403 ? 'Wrong setup key.' : ex.status === 409 ? 'Owner already set up.' : ex.status === 0 ? 'No connection.' : 'Something went wrong.';
         const label = setupMode ? 'Create owner account' : 'Login';
@@ -362,10 +362,35 @@ async function doLogin(username, password, setupKey, { keepMatrix = false } = {}
   } catch (e) { setCreds(null); throw e; }
 }
 
+// Matrix login + Intersect account (Settings): the Matrix inbox stays exactly as it is; the Intersect account is only used for the
+// server's features (calls/TURN, GIFs and stickers, direct transfers, push). No Intersect chats, keys or inbox are loaded.
+async function attachIntersect(username, password) {
+  const u = normUser(username);
+  const { authToken } = await deriveKeys(u, password);
+  setCreds({ username: u, authToken });
+  try {
+    const info = await api.me(); // 404 = no such user, 401 = wrong password
+    await db.kvSet('companion', { username: u, authToken, base: getBase() });
+    S.klipy = info.klipy; S.vapid = info.vapid; S.companion = u;
+  } catch (e) { setCreds(null); throw e; }
+}
+async function detachIntersect() {
+  if (fcmToken && getCreds()) await api.fcmUnregister(fcmToken).catch(() => {});
+  if (upEp && getCreds()) await api.upUnregister(upEp).catch(() => {});
+  fcmToken = ''; upEp = ''; setCreds(null); S.companion = null; S.klipy = false;
+  await db.kvDel('companion'); setBase('');
+  if (native) nativeBoot();
+}
+async function restoreCompanion() {
+  const c = await db.kvGet('companion'); if (!c || !getBase()) return;
+  setCreds({ username: c.username, authToken: c.authToken }); S.companion = c.username;
+  api.me().then((i) => { S.klipy = i.klipy; S.vapid = i.vapid; }).catch((e) => { if (e.status === 401 || e.status === 404) { setCreds(null); S.companion = null; db.kvDel('companion'); toast('Your Intersect account no longer works here. Log in again in Settings.', 5000); } });
+}
+
 async function wipeLocal() {
   try { if (mx.account()) await mx.logout(); } catch {}
   await db.msgsClear(); await db.blobsClear(); await db.keysClear();
-  for (const k of ['unread', 'mxOnly', 'mxrooms', 'mxinvites', 'mxmutes', 'mxRoomNames', 'mxav', 'cacheOwner', 'periods']) await db.kvDel(k);
+  for (const k of ['companion', 'unread', 'mxOnly', 'mxrooms', 'mxinvites', 'mxmutes', 'mxRoomNames', 'mxav', 'cacheOwner', 'periods']) await db.kvDel(k);
   mxRooms = {}; mxInvites = {}; S.unread = {}; periods = null; for (const k in mxAvCache) delete mxAvCache[k];
 }
 
@@ -375,9 +400,9 @@ async function logout(reason = '') {
   if (S.me && S.me.isAdmin && getCreds()) await api.deleteDevice().catch(() => {}); // stop holding messages for this device
   try { const reg = await navigator.serviceWorker.getRegistration(); const sub = reg && (await reg.pushManager.getSubscription()); if (sub && getCreds()) { await api.unsubscribe(sub.endpoint).catch(() => {}); await sub.unsubscribe(); } } catch {}
   if (S.ws) { const w = S.ws; S.ws = null; w.onclose = null; w.close(); }
-  if (native) { nat.keepAlive(false); nat.clearNotifications(); }
+  if (native) { if (fcmToken && getCreds()) api.fcmUnregister(fcmToken).catch(() => {}); fcmToken = ''; if (upEp && getCreds()) api.upUnregister(upEp).catch(() => {}); upEp = ''; bgPoll(false); nat.clearNotifications(); }
   setCreds(null);
-  await db.kvDel('session'); await db.kvDel('profile');
+  await db.kvDel('session'); await db.kvDel('profile'); await db.kvDel('companion'); S.companion = null;
   if (!(S.me && S.me.isAdmin)) await db.keysClear(); // admin keys are irreplaceable (passwords aren't stored): keep them; use Export for backup
   document.querySelectorAll('.sheet-wrap').forEach((n) => n.remove());
   S.me = null; S.conv = null; V.conv = null;
@@ -428,10 +453,11 @@ async function startMatrixOnly() {
   await db.kvSet('cacheOwner', 'mx:' + acc.userId); await db.kvSet('mxOnly', true);
   S.me = { username: 'matrix', displayName: acc.userId, isAdmin: false, matrixOnly: true }; S.peer = null;
   rememberAccount('matrix', acc.userId, acc.hs, acc.userId, '');
+  await restoreCompanion();
   S.unread = (await db.kvGet('unread')) || {}; S.nick = '';
   mx.myProfile().then(async (p) => { if (p && p.displayname) S.me.displayName = p.displayname; if (p && p.avatar_url) S.me.avatar = await mxLoadOwnAvatar(p.avatar_url); renderSidebar(); }).catch(() => {});
   buildShell(); await mxStart(); renderSidebar(); flushOutbox(); syncCycleBtn(); syncCycleName();
-  if (native) { nat.permissions(); nat.keepAlive(S.settings.bgConn !== false); }
+  if (native) nativeBoot();
   applyRetention(); setInterval(applyRetention, 3600000);
   checkShare();
 }
@@ -441,19 +467,21 @@ async function startApp(info) {
     catch (e) {
       if (e.status === 404) return logout('Your account no longer exists.');
       info = await db.kvGet('profile');
-      if (!info) return showLogin('No connection.');
+      if (!info || !info.me) return showLogin('No connection.');
       if (e.status === 401) { S.me = info.me; buildShell(); setTimeout(wrongPassword, 300); return; }
     }
   }
+  if (!info || !info.me) { await db.kvDel('profile'); return showLogin('Could not read your account from the server. Check the server address and try again.'); }
   await db.kvSet('profile', info);
   S.me = info.me; S.peer = info.peer; S.vapid = info.vapid; S.klipy = info.klipy;
   S.unread = (await db.kvGet('unread')) || {};
   S.nick = (await db.kvGet('nick')) || '';
   buildShell(); setTimeout(() => { syncCycleBtn(); syncCycleName(); }, 1500);
+  if (!S.me) return; // logged out while starting
   if (S.me.isAdmin) { await refreshUsers(); await ensureGuestKey(); hintLocked(); }
   mxStart();
   connectWS(); pullInbox(); flushOutbox(); loadMutes(); applyRetention(); setInterval(applyRetention, 3600000);
-  if (native) { nat.permissions(); nat.keepAlive(S.settings.bgConn !== false); } else if (Notification.permission === 'granted') subscribePush().catch(() => {}); else maybePromptNotifications();
+  if (native) nativeBoot(); else if (Notification.permission === 'granted') subscribePush().catch(() => {}); else maybePromptNotifications();
   checkShare();
 }
 
@@ -526,6 +554,7 @@ function previewOf(r) {
 }
 let sideTimer;
 function sideItems() {
+  if (!S.me) return [];
   const rooms0 = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
   if (S.me.isAdmin) return [...S.users, ...rooms0];
   const owner = { username: S.me.username, displayName: (S.peer && S.peer.displayName) || 'Owner', avatar: S.peer && S.peer.avatar };
@@ -1521,7 +1550,7 @@ async function sendCtrl(conv, payload) {
 
 async function flushOutbox() {
   if (!S.me || (!getCreds() && !S.me.matrixOnly)) return;
-  const q = getCreds() ? (await db.kvGet('ctrlq')) || [] : [];
+  const q = getCreds() && !S.me.matrixOnly ? (await db.kvGet('ctrlq')) || [] : [];
   if (q.length) { await db.kvSet('ctrlq', []); for (const c of q) { try { await api.send(c); } catch (e) { if (e.status === 0) { const k = (await db.kvGet('ctrlq')) || []; k.push(c); await db.kvSet('ctrlq', k); } } } }
   const convs = [...(S.me.matrixOnly ? [] : S.me.isAdmin ? S.users.map((u) => u.username) : [S.me.username]), ...Object.keys(mxRooms).map((id) => MX + id)];
   for (const c of convs) for (const r of await db.msgsByConv(c, 40)) if (r.mine && r.status === 'sending') transmit(r);
@@ -1532,7 +1561,7 @@ let pulling = false, again = false;
 let pullStart = 0;
 let lastPull = 0, lastProfiles = 0;
 async function pullInbox() {
-  if (!S.me || !getCreds() || S.locked) return;
+  if (!S.me || S.me.matrixOnly || !getCreds() || S.locked) return;
   if (pulling && Date.now() - pullStart < 45000) { again = true; return; } // a stuck pull (stalled request) must not block the queue forever
   pulling = true; pullStart = lastPull = Date.now();
   try {
@@ -1624,9 +1653,9 @@ async function processIncoming(m) {
     } else rec.expired = true;
   } else rec.type = 'bad';
   await db.msgPut(rec);
-  const open = V.conv === m.conv, seen = open && document.visibilityState === 'visible';
+  const open = V.conv === m.conv, seen = open && document.visibilityState === 'visible' && (!native || document.hasFocus());
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen ? 'in' : null }); V.stick(); }
-  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing(); notifyNative(m.conv); }
+  if (!seen && !echo) { S.unread[m.conv] = (S.unread[m.conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); playPing(); notifyNative(m.conv, m.conv, rec); }
   renderSidebar();
   return true;
 }
@@ -1636,8 +1665,131 @@ async function processIncoming(m) {
 let sndCtx = null, lastPing = 0;
 const unlockSound = () => { try { sndCtx = sndCtx || new (window.AudioContext || window.webkitAudioContext)(); if (sndCtx.state === 'suspended') sndCtx.resume(); } catch {} };
 ['pointerdown', 'keydown'].forEach((ev) => window.addEventListener(ev, unlockSound, { passive: true }));
+// ---- Android app: push wake-ups. Firebase when this APK was built with google-services.json AND the server has a Firebase key; otherwise UnifiedPush (a distributor app such as ntfy on the phone, nothing needed on the server);
+// otherwise a check every 10 minutes.
+let fcmToken = '', upEp = '', upProblem = '', fcmWhy = '';
+const setPushStatus = (t) => { try { localStorage.setItem('push_status', t); } catch {} };
+const pushStatus = () => { try { return localStorage.getItem('push_status') || ''; } catch { return ''; } };
+async function registerFcmToken(token, base) {
+  let ok = false;
+  if (getCreds()) { try { await api.fcmRegister(token); ok = true; } catch (e) { setPushStatus('Firebase: the server refused the device (' + (e.message || e.status) + ')'); } }
+  if (mx.account()) { try { await mx.setPusher(token, base + '/_matrix/push/v1/notify'); ok = true; } catch {} }
+  return ok;
+}
+async function setupFcm() {
+  if (!native) return false;
+  const why = (t) => { fcmWhy = t; return false; };
+  const token = await nat.fcmToken();
+  if (!token) return why(/no firebase in this build/.test(nat.fcmError) ? 'this APK was built without google-services.json' : nat.fcmError || 'no token');
+  const base = getBase(); if (!base) return why('no Intersect server set (Settings → Intersect account)');
+  const c = await fetch(base + '/api/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+  if (!c) return why('could not reach the Intersect server');
+  if (!c.fcm) return why('the Intersect server has no Firebase key (secret FCM_SERVICE_ACCOUNT missing or invalid)');
+  fcmToken = token;
+  const ok = await registerFcmToken(token, base);
+  if (ok) { fcmWhy = 'active'; setPushStatus('Firebase: active'); } else why('the server refused this device');
+  return ok;
+}
+async function registerUpEndpoint(ep) {
+  if (!ep) return false;
+  let ok = false, problem = '';
+  if (getCreds()) { try { await api.upRegister(ep); ok = true; } catch (e) { problem = 'the Intersect server refused this device (' + (e.status || e.message || 'error') + ')'; } }
+  if (mx.account()) {
+    try {
+      // a distributor that is itself a Matrix gateway can be used directly; otherwise the public UnifiedPush rewrite gateway forwards to it
+      let url = 'https://matrix.gateway.unifiedpush.org/_matrix/push/v1/notify';
+      try { const j = await fetch(ep).then((r) => r.json()); if (j && j.unifiedpush && j.unifiedpush.gateway === 'matrix') url = ep; } catch {}
+      await mx.setPusher(ep, url, 'app.intersect.messenger.up'); ok = true;
+    } catch (e) { problem = problem || 'the Matrix server refused the push registration (' + (e.status || e.message || 'error') + ')'; }
+  }
+  upProblem = ok ? problem : problem; // a partial failure is still shown
+  return ok;
+}
+async function setupUp() {
+  const st = await nat.upDistributors();
+  if (!st.list.length) { setPushStatus('UnifiedPush: no distributor app installed (install ntfy); checking every 10 minutes instead'); return false; }
+  let cur = st.list.some((d) => d.pkg === st.current) ? st.current : '';
+  if (!cur) { cur = st.list[0].pkg; await nat.upRegister(cur); setPushStatus('UnifiedPush: waiting for ' + st.list[0].label + '…'); return false; } // the endpoint arrives through onUpEndpoint
+  if (!st.endpoint) { await nat.upRegister(cur); setPushStatus('UnifiedPush: waiting for the distributor…'); return false; }
+  upEp = st.endpoint;
+  const ok = await registerUpEndpoint(st.endpoint);
+  setPushStatus(ok ? 'UnifiedPush: active' + (upProblem ? ' – but ' + upProblem : '') : upProblem ? 'UnifiedPush: ' + upProblem : 'UnifiedPush: log in to an Intersect account or Matrix to register this device');
+  return ok;
+}
+// Fallback: no permanent notification; Android wakes the app about every 10 minutes to check for new messages (no calls).
+function pollCfg() {
+  const c = {}; const m = mx.pollInfo(); if (m) c.mx = m;
+  const cr = getCreds(); if (cr && S.me && !S.me.matrixOnly) c.is = { base: getBase(), user: cr.username, auth: cr.authToken, dev: getDevice() };
+  return c.mx || c.is ? c : null;
+}
+function bgPoll(on) { nat.poll(on ? pollCfg() : null); }
+async function dropPush() { // leaving Firebase / UnifiedPush: forget this device everywhere
+  try {
+    if (fcmToken) { if (getCreds()) await api.fcmUnregister(fcmToken).catch(() => {}); if (mx.account()) await mx.removePusher(fcmToken, 'app.intersect.messenger').catch(() => {}); fcmToken = ''; }
+    const st = await nat.upDistributors(); const ep = upEp || st.endpoint;
+    if (ep) { if (getCreds()) await api.upUnregister(ep).catch(() => {}); if (mx.account()) await mx.removePusher(ep, 'app.intersect.messenger.up').catch(() => {}); }
+    if (st.current) await nat.upUnregister();
+    upEp = '';
+  } catch {}
+}
+let pushListening = false;
+async function nativeBoot() {
+  nat.permissions();
+  if (!pushListening) {
+    pushListening = true;
+    nat.onFcmToken((t) => { if (t && t !== fcmToken) { fcmToken = t; registerFcmToken(t, getBase()); } });
+    nat.onUpEndpoint(async (ep) => { if (ep) { upEp = ep; const ok = await registerUpEndpoint(ep); setPushStatus(ok ? 'UnifiedPush: active' + (upProblem ? ' – but ' + upProblem : '') : upProblem ? 'UnifiedPush: ' + upProblem : 'UnifiedPush: log in to register this device'); bgPoll(!ok); } });
+  }
+  const pref = (S.settings && S.settings.push) || 'auto'; // 'auto' = Firebase if available, else UnifiedPush; 'up' = UnifiedPush only; 'none' = check every 10 minutes only
+  setPushStatus('');
+  try {
+    let ok = false;
+    if (pref === 'none') { await dropPush(); setPushStatus('Checking for messages every 10 minutes'); }
+    else {
+      if (pref === 'auto') ok = await setupFcm().catch(() => false);
+      if (!ok) ok = await setupUp().catch(() => false);
+      if (!ok && !pushStatus()) setPushStatus('Checking for messages every 10 minutes');
+    }
+    bgPoll(!ok); // the 10-minute check only runs while no push channel works
+  } catch { bgPoll(true); }
+}
+async function openPushSettings() {
+  const s = S.settings; const err = h('div', { class: 'muted' }); const body = h('div', {});
+  const pref = s.push || 'auto';
+  const st = await nat.upDistributors();
+  const choice = (val, title, sub) => h('button', { class: 'btn ' + (pref === val ? '' : 'ghost'), style: { width: '100%', textAlign: 'left', margin: '4px 0' }, onclick: async () => { s.push = val; await saveSettings(); await nativeBoot(); sh.close(); openPushSettings(); } }, title + (sub ? ' – ' + sub : ''));
+  body.append(
+    h('p', { class: 'muted' }, 'How the Android app is woken up when a message or call arrives while it is closed. Nothing readable is ever sent through these services.'),
+    choice('auto', 'Automatic', 'Firebase if this app and the server have it, otherwise UnifiedPush'),
+    choice('up', 'UnifiedPush only', 'your own distributor app, e.g. ntfy, no Google'),
+    choice('none', 'Check every 10 minutes', 'no push service; no permanent notification; calls do not ring'));
+  if (pref !== 'none') {
+    body.append(h('div', { class: 'sec' }, 'UnifiedPush distributor app'));
+    if (!st.list.length) body.append(h('p', { class: 'muted' }, 'No UnifiedPush distributor is installed. Install ntfy (F-Droid or Play Store), open it once, then reopen this app.'));
+    for (const d of st.list) body.append(h('button', { class: 'btn ' + (st.current === d.pkg ? '' : 'ghost'), style: { width: '100%', margin: '4px 0' }, onclick: async () => { await nat.upRegister(d.pkg); setPushStatus('UnifiedPush: waiting for ' + d.label + '…'); toast('Registering with ' + d.label); sh.close(); setTimeout(nativeBoot, 1500); } }, d.label));
+  }
+  body.append(h('div', { class: 'muted', style: { margin: '10px 0' } }, 'Status: ' + (pushStatus() || 'not checked yet')));
+  if (pref === 'auto') body.append(h('div', { class: 'muted', style: { margin: '4px 0 10px' } }, 'Firebase: ' + (fcmWhy === 'active' ? 'active' : fcmWhy ? 'not used – ' + fcmWhy : 'not checked yet')));
+  if (getCreds()) body.append(h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: async (e) => {
+    e.target.disabled = true; err.textContent = 'Sending…';
+    try {
+      const r = await api.pushTest();
+      err.textContent = !r.firebaseDevices && !r.upDevices ? 'No device of this account is registered for push on the Intersect server (' + (pushStatus() || 'no status') + (fcmWhy && fcmWhy !== 'active' ? '; Firebase not used – ' + fcmWhy : '') + '). Matrix chats can still use push without it.' : r.results.map((x) => x.via + ': ' + (x.status >= 200 && x.status < 300 ? 'sent' : 'failed ' + x.status + ' ' + x.detail)).join('\n');
+    } catch (ex) { err.textContent = 'Test failed: ' + (ex.message || ex.status); }
+    e.target.disabled = false;
+  } }, 'Send test push to my devices'), err);
+  err.style.whiteSpace = 'pre-wrap';
+  const sh = openSheet('Push notifications', body, { center: true });
+}
 // Android app: a native notification when a message arrives while the app is in the background (no message content, same as the website)
-function notifyNative(conv, tag) { if (native && document.hidden && !isMuted(conv)) nat.notify('Intersect Messenger', 'New message', tag || conv); }
+function notifyNative(conv, tag, rec) {
+  if (!native || S.settings.notify === false || (document.visibilityState === 'visible' && document.hasFocus()) || isMuted(conv)) return;   // split screen: visible but not focused still notifies
+  if (S.settings.hideBody !== false || !rec) return nat.notify('Intersect Messenger', 'New message', tag || conv);
+  // body shown: sender name and the message (media shows what it is)
+  const who = (convPeer(conv) || {}).displayName || 'Intersect Messenger';
+  const what = rec.type === 'text' ? String(rec.text || '').slice(0, 200) : rec.kind === 'image' ? '📷 Photo' : rec.kind === 'video' ? '🎬 Video' : rec.kind === 'audio' ? '🎤 Voice message' : rec.type === 'media' ? '📎 File' : 'New message';
+  nat.notify(who, what, tag || conv);
+}
 // Android app: save received photos and videos to the gallery when the setting is on
 function autoSave(rec, blob) {
   if (!native || !S.settings.autoSave || !blob || !(rec.kind === 'image' || rec.kind === 'video')) return;
@@ -1654,7 +1806,7 @@ function playPing() {
   } catch {}
 }
 const rtc = createRtc({
-  callBlock: () => (native && S.me && S.me.matrixOnly ? 'You need to log in to an Intersect server to use calls (Settings → Intersect account).' : ''),
+  callBlock: () => (native && S.me && S.me.matrixOnly && !getCreds() ? 'You need to log in to an Intersect server to use calls (Settings → Intersect account).' : ''),
   send: (o) => { if (isMx(o.to)) return mxSig(o); const ws = S.ws; if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return true; } return false; },
   keys: async (conv) => { const k = await keysFor(conv); return isMx(conv) ? [...k, await mxCallKey(conv)] : k; },
   alwaysOnline: (conv) => isMx(conv),
@@ -1687,7 +1839,7 @@ async function p2pFile({ conv, id, name, mime, size, blob, mine }) {
   const rec = { id, conv, mine, ts: Date.now(), type: 'media', kind, mime, name, size, w: 0, h: 0, dur: 0, liked_by: {}, p2p: true, ...(mine ? { status: 'sent', progress: 1, uploaded: true } : {}) };
   await db.blobSet(id, blob);
   await db.msgPut(rec);
-  const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
+  const open = V.conv === conv, seen = open && document.visibilityState === 'visible' && (!native || document.hasFocus());
   if (open) { V.pinned = true; addRow(rec, { animate: seen ? (mine ? 'out' : 'in') : null }); V.stick(); }
   if (!mine && !seen) { S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); playPing(); }
   renderSidebar();
@@ -1702,7 +1854,7 @@ function pickDirect() {
 }
 
 function connectWS() {
-  if (S.ws || !getCreds() || !S.me || S.locked) return;
+  if (S.ws || !getCreds() || !S.me || S.me.matrixOnly || S.locked) return;
   let ws, hb;
   api.statusHint = myStatus();
   try { ws = new WebSocket(api.wsUrl()); } catch { return; }
@@ -1884,20 +2036,22 @@ function openSettings() {
       h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Message sound'), h('div', { class: 'muted' }, 'Short sound for new messages while the app is open.')),
         h('button', { class: 'switch' + (s.sound !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.sound !== false), onclick: async () => { s.sound = s.sound === false; await saveSettings(); if (s.sound !== false) playPing(); render(); } }, h('i', {}))),
       !native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Push notifications'), h('div', { class: 'muted' }, ('Notification' in window ? Notification.permission : 'unsupported'))), h('button', { class: 'btn ghost', onclick: async () => { await enablePush(); render(); } }, 'Enable')),
+      native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Show notifications'), h('div', { class: 'muted' }, 'A notification (without the message text) when something arrives while the app is in the background.')),
+        h('button', { class: 'switch' + (s.notify !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.notify !== false), onclick: async () => { s.notify = s.notify === false; await saveSettings(); if (s.notify !== false) nat.permissions(); render(); } }, h('i', {}))),
       native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Save photos and videos to gallery'), h('div', { class: 'muted' }, 'Photos and videos you receive are also saved to your phone’s gallery (Pictures/Intersect).')),
         h('button', { class: 'switch' + (s.autoSave ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.autoSave), onclick: async () => { s.autoSave = !s.autoSave; await saveSettings(); render(); } }, h('i', {}))),
-      native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Receive messages and calls in the background'), h('div', { class: 'muted' }, 'Keeps the app connected so messages and calls arrive while it is closed. Uses a little battery.')),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' } },
-          h('button', { class: 'switch' + (s.bgConn !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.bgConn !== false), onclick: async () => { s.bgConn = s.bgConn === false; await saveSettings(); nat.keepAlive(s.bgConn !== false); render(); } }, h('i', {})),
-          null)),
-      native && S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Intersect account'), h('div', { class: 'muted' }, 'Choose your Intersect server, then log in, to chat with Intersect users and use GIFs, stickers and the call server.')), h('button', { class: 'btn ghost', onclick: () => openIntersectLogin() }, 'Login')),
+      native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Push notifications'), h('div', { class: 'muted' }, pushStatus() || 'Firebase, UnifiedPush or background connection')), h('button', { class: 'btn ghost', onclick: () => openPushSettings() }, 'Set up')),
+      native && s.notify !== false && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Hide message body in notifications'), h('div', { class: 'muted' }, 'On: notifications only say “New message”. Off: they show the sender’s name and the message.')),
+        h('button', { class: 'switch' + (s.hideBody !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.hideBody !== false), onclick: async () => { s.hideBody = s.hideBody === false; await saveSettings(); render(); } }, h('i', {}))),
+      native && S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Intersect account'), h('div', { class: 'muted' }, S.companion ? 'Connected as ' + S.companion + '. Your inbox stays on Matrix; this account provides calls, GIFs, stickers and notifications.' : 'Choose your Intersect server, then log in. Your inbox stays on Matrix; the account provides calls, GIFs, stickers and notifications.')), S.companion ? h('button', { class: 'btn ghost', onclick: async () => { if (!confirm('Disconnect the Intersect account? Your Matrix chats are not affected.')) return; await detachIntersect(); toast('Intersect disconnected'); render(); } }, 'Disconnect') : h('button', { class: 'btn ghost', onclick: () => openIntersectLogin() }, 'Login')),
       rtc.supported && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Remove background during video call'), h('div', { class: 'muted' }, 'Replaces your background with a random wallpaper, processed on this device. You can also switch it on or off with the button in the call.')),
         h('button', { class: 'switch' + (s.bgRemove ? ' on' : ''), role: 'switch', 'aria-checked': String(!!s.bgRemove), onclick: async () => { s.bgRemove = !s.bgRemove; await saveSettings(); render(); } }, h('i', {}))),
       !S.me.matrixOnly && h('div', { class: 'list-row' }, h('div', { style: { fontWeight: 600 } }, S.me.isAdmin ? 'Mute everything' : 'Mute'), h('button', { class: 'btn ghost', onclick: () => { if (S.me.isAdmin) openMuteAll(); else openMuteSheet(S.me.username); } }, 'Options')),
 
-      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Test notification'), h('div', { class: 'muted' }, 'Delayed test: tap, then close the app completely.')),
+      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Test notification'), h('div', { class: 'muted' }, native ? 'Delayed test: tap, then minimize the app.' : 'Delayed test: tap, then close the app completely.')),
         h('div', { class: 'row-flex' }, h('button', { class: 'btn ghost', onclick: () => runPushTest(0) }, 'Now'), h('button', { class: 'btn ghost', onclick: () => runPushTest(15) }, 'In 15 s'))),
-      isAndroid && h('p', { class: 'muted' }, 'Android: if nothing arrives after swiping the app away, open system Settings → Apps → Intersect → Battery and choose Unrestricted, and make sure notifications are allowed for Chrome/the installed app.'),
+      native && h('p', { class: 'muted' }, 'If nothing arrives in the background, open Android Settings → Apps → Intersect Messenger → Battery and choose Unrestricted, and make sure Notifications are allowed.'),
+      isAndroid && !native && h('p', { class: 'muted' }, 'Android: if nothing arrives after swiping the app away, open system Settings → Apps → Intersect → Battery and choose Unrestricted, and make sure notifications are allowed for Chrome/the installed app.'),
 
       mx.account() && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Show read receipt'), h('div', { class: 'muted' }, 'Matrix chats: tell people when you read their messages, and show a double checkmark when they read yours.')),
         h('button', { class: 'switch' + (s.mxReceipts !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.mxReceipts !== false), onclick: async () => { s.mxReceipts = s.mxReceipts === false; await saveSettings(); render(); } }, h('i', {}))),
@@ -2141,6 +2295,13 @@ function openChangePassword() {
 }
 
 async function runPushTest(delay) {
+  if (native) {   // the Android app has no web push: test the native notification instead
+    if (S.settings.notify === false) return toast('Turn on “Show notifications” first.');
+    await nat.permissions();
+    if (delay) { toast(`Close the app now. A test notification arrives in ${delay} s.`, 6000); setTimeout(() => nat.notify('Intersect Messenger', 'Test notification', 'test'), delay * 1000); }
+    else nat.notify('Intersect Messenger', 'Test notification', 'test');
+    return;
+  }
   try {
     const r = await api.pushTest(delay);
     if (r.scheduled) return toast(`Close the app now. A test notification arrives in ${r.scheduled} s.`, 6000);
@@ -2403,7 +2564,7 @@ async function mxIncoming(roomId, ev, initial) {
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen && !initial ? 'in' : null }); V.stick(); }
   if (!seen && !mine && !initial) {
     S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); if (!isMuted(conv)) playPing();
-    if (native) notifyNative(conv, 'mx' + roomId); else if (!isMuted(conv) && document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
+    if (native) notifyNative(conv, 'mx' + roomId, rec); else if (!isMuted(conv) && document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
   }
 }
 async function mxTransmit(rec) {
@@ -3154,7 +3315,7 @@ function openPollSheet() {
 }
 
 // ======================================================= about / Matrix sessions / Matrix rooms
-const APP_VERSION = '53';
+const APP_VERSION = '54';
 function openAbout() {
   openSheet('About', h('div', { style: { textAlign: 'center' } }, h('div', { class: 'logo', html: ic.lock, style: { margin: '0 auto 10px' } }),
     h('h2', { style: { margin: '0 0 4px' } }, 'Intersect Messenger'), h('div', { class: 'muted' }, 'Version ' + APP_VERSION), h('p', { style: { marginTop: '14px' } }, 'Created by Bane Kondic')), { center: true });
@@ -3316,3 +3477,22 @@ function quoteEl(rec) {
   } }, h('div', { class: 'q-who' }, who), h('div', { class: 'q-snip' }, rp.snip || 'Message'));
   return q;
 }
+
+// Sliders in Settings must not move while the page is being scrolled: a touch that starts during/turns into a scroll is ignored and the value restored.
+(() => {
+  let lastScroll = 0, active = null;
+  const st = new WeakMap();
+  const isR = (t) => t && t.tagName === 'INPUT' && t.type === 'range';
+  document.addEventListener('scroll', () => { lastScroll = Date.now(); if (active && st.get(active)) st.get(active).bad = true; }, true);
+  document.addEventListener('wheel', () => { lastScroll = Date.now(); }, { capture: true, passive: true });
+  document.addEventListener('touchstart', (e) => { const t = e.target; if (!isR(t)) return; const p = e.touches[0]; active = t; st.set(t, { x: p.clientX, y: p.clientY, v: t.value, bad: Date.now() - lastScroll < 350 }); }, { capture: true, passive: true });
+  document.addEventListener('touchmove', (e) => {
+    const o = active && st.get(active); if (!o || o.bad) return; const p = e.touches[0];
+    const dy = Math.abs(p.clientY - o.y), dx = Math.abs(p.clientX - o.x);
+    if (dy > 6 && dy > dx) o.bad = true; // vertical drag = scrolling, not sliding
+  }, { capture: true, passive: true });
+  const end = () => { const t = active; active = null; if (t) setTimeout(() => st.delete(t), 80); };
+  document.addEventListener('touchend', end, true); document.addEventListener('touchcancel', end, true);
+  const block = (e) => { const t = e.target; if (!isR(t)) return; const o = st.get(t); if (o && o.bad) { t.value = o.v; e.stopImmediatePropagation(); } };
+  document.addEventListener('input', block, true); document.addEventListener('change', block, true);
+})();

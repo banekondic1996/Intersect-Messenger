@@ -8,6 +8,7 @@ export const getBase = () => base;
 let deviceId = '';
 export const setCreds = (c) => { creds = c; };
 export const getCreds = () => creds;
+export const getDevice = () => deviceId;
 export const setDevice = (d) => { deviceId = d; };
 
 export const config = () => fetch(base + '/api/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
@@ -62,6 +63,11 @@ export const api = {
   verifyUser: (b) => call('POST', '/api/admin/verify', b),
   deleteDevice: () => call('DELETE', '/api/device'),
   changePassword: (authToken) => call('POST', '/api/password', { authToken }),
+  fcmRegister: (token) => call('POST', '/api/fcm/register', { token }),
+  fcmUnregister: (token) => call('POST', '/api/fcm/unregister', { token }),
+  upRegister: (endpoint) => call('POST', '/api/up/register', { endpoint }),
+  upUnregister: (endpoint) => call('POST', '/api/up/unregister', { endpoint }),
+  pushTest: () => call('POST', '/api/fcm/test', {}),
   pushTest: (delay = 0) => call('POST', '/api/push/test' + (delay ? `?delay=${delay}` : '')),
   rtcIce: () => call('GET', '/api/rtc/ice'),
   rtcIcePublic: () => fetch(base + '/api/rtc/ice-public', { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error('ice'); return r.json(); }),

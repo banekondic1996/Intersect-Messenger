@@ -21,7 +21,19 @@ export const nat = {
   onSso: (cb) => native && safe(() => P.addListener('sso', (e) => cb(e && e.url))),
   exitApp: () => native && safe(() => P.exitApp()),
   connectionSettings: () => native && safe(() => P.openConnectionSettings()),
-  keepAlive: (on) => native && safe(() => (on ? P.startService() : P.stopService())),
+  fcmError: '',
+  fcmToken: async () => {
+    if (!native || !P) return '';
+    try { return (await Promise.race([P.fcmToken(), new Promise((_, no) => setTimeout(() => no(new Error('timed out: this phone cannot reach Google (no Google Play services?)')), 10000))])).token || ''; }
+    catch (e) { nat.fcmError = String((e && e.message) || e); return ''; }
+  },
+  onFcmToken: (cb) => native && safe(() => P.addListener('fcmToken', (e) => cb(e && e.token))),
+  upDistributors: () => (native ? safe(() => P.upDistributors(), { list: [], current: '', endpoint: '' }) : { list: [], current: '', endpoint: '' }),
+  upRegister: (distributor) => (native ? safe(() => P.upRegister({ distributor }), null) : null),
+  upUnregister: () => native && safe(() => P.upUnregister()),
+  onUpEndpoint: (cb) => native && safe(() => P.addListener('upEndpoint', (e) => cb((e && e.endpoint) || ''))),
+  // fallback without Firebase/UnifiedPush: Android wakes the app about every 10 minutes to check for new messages (cfg = what to check)
+  poll: (cfg) => native && safe(() => (cfg ? P.pollStart({ cfg: JSON.stringify(cfg) }) : P.pollStop())),
   permissions: () => native && safe(() => P.requestPermissions()),
   notify: (title, body, tag) => native && safe(() => P.notify({ title, body, tag: tag || '' })),
   clearNotifications: () => native && safe(() => P.clearNotifications()),

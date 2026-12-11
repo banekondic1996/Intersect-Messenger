@@ -4,6 +4,7 @@ import { SCHEMA } from './schema.js';
 // token) that is cryptographically independent of the AES key, so a DB leak cannot decrypt anything.
 
 import { sendPush } from './push.js';
+import { getFcm, sendFcm, fcmUser, upSend, okEndpoint, pushDevices } from './fcm.js';
 
 const MAX_BODY_CHARS = 24000;
 const MAX_UPLOAD = 35 * 1024 * 1024 + 1024; // largest allowed (video) + encryption overhead
@@ -142,7 +143,15 @@ async function pushAll(env, username, { respectMute = true, conv = '*' } = {}) {
     })
   );
 }
-const pushTo = (env, username, conv) => pushAll(env, username, { conv });
+const pushTo = async (env, username, conv) => {
+  const web = await pushAll(env, username, { conv });
+  // Firebase (Android app), if the owner set it up: data only, no content
+  try {
+    const muted = await env.DB.prepare('SELECT 1 FROM mutes WHERE owner = ? AND conv IN (?, ?) AND until > ? LIMIT 1').bind(username, conv, '*', Date.now()).first();
+    if (!muted) await pushDevices(env, username, { kind: 'msg', conv: String(conv).slice(0, 64) });
+  } catch {}
+  return web;
+};
 
 async function ping(env, usernames) {
   try {
@@ -193,7 +202,8 @@ async function handleApi(request, env, ctx) {
   // Public settings the login screen needs
   if (path === '/api/config' && method === 'GET') {
     const g = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(ROOM).first();
-    return new Response(JSON.stringify({ app: 'intersect', guest: false }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
+    const fcmCfg = await getFcm(env).catch(() => null);
+    return new Response(JSON.stringify({ app: 'intersect', guest: false, fcm: fcmCfg ? { enabled: true } : null }), { headers: { 'content-type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
   }
 
   // One-time owner setup
@@ -480,6 +490,39 @@ async function handleApi(request, env, ctx) {
   }
   if (path === '/api/rtc/ice' && method === 'GET') return iceResponse(env, 14400);
 
+  // ----- Firebase (optional, Android app) -----
+  if (path === '/api/fcm/register' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    if (typeof b.token !== 'string' || b.token.length < 20 || b.token.length > 400 || !(await getFcm(env))) return err(400, 'bad_input');
+    await env.DB.prepare('INSERT INTO fcm_tokens (token, username, created_at) VALUES (?, ?, ?) ON CONFLICT(token) DO UPDATE SET username = excluded.username').bind(b.token, me.username, Date.now()).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/fcm/unregister' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    await env.DB.prepare('DELETE FROM fcm_tokens WHERE token = ? AND username = ?').bind(String(b.token || ''), me.username).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/up/register' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    if (!okEndpoint(String(b.endpoint || ''))) return err(400, 'bad_input');
+    await env.DB.prepare('INSERT INTO up_endpoints (endpoint, username, created_at) VALUES (?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET username = excluded.username').bind(b.endpoint, me.username, Date.now()).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/up/unregister' && method === 'POST') {
+    const b = await request.json().catch(() => ({}));
+    await env.DB.prepare('DELETE FROM up_endpoints WHERE endpoint = ? AND username = ?').bind(String(b.endpoint || ''), me.username).run();
+    return json({ ok: true });
+  }
+  // Sends a real test push to this account's Android devices and reports what Firebase / the distributor answered.
+  if (path === '/api/fcm/test' && method === 'POST') {
+    const cfg = await getFcm(env);
+    const { results: toks } = await env.DB.prepare('SELECT token FROM fcm_tokens WHERE username = ?').bind(me.username).all();
+    const { results: eps } = await env.DB.prepare('SELECT endpoint FROM up_endpoints WHERE username = ?').bind(me.username).all();
+    const out = [];
+    for (const t of toks) { const r = await sendFcm(env, t.token, { kind: 'msg', conv: 'test' }); out.push({ via: 'firebase', status: r.status, detail: r.text }); }
+    for (const e of eps) { const r = await upSend(e.endpoint, { kind: 'msg', conv: 'test' }); out.push({ via: 'unifiedpush', status: r.status, detail: r.text }); }
+    return json({ configured: !!cfg, firebaseDevices: toks.length, upDevices: eps.length, results: out });
+  }
   // Diagnostics: sends a real push to this user's own subscriptions and reports what the push service answered.
   if (path === '/api/push/test' && method === 'POST') {
     const { results: subs } = await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE username = ?').bind(me.username).all();
@@ -592,6 +635,24 @@ export default {
       for (const k in CORS) res.headers.set(k, CORS[k]);
       return res;
     }
+    // Matrix push gateway: lets Matrix homeservers wake the Android app through Firebase (content never passes through here)
+    if (url.pathname === '/_matrix/push/v1/notify' && request.method === 'POST') {
+      await ensureReady(env0);
+      const b = await request.json().catch(() => null);
+      const n = b && b.notification;
+      if (!n || !Array.isArray(n.devices)) return new Response(JSON.stringify({ rejected: [] }), { headers: { 'content-type': 'application/json' } });
+      const hasFcm = !!(await getFcm(env));
+      const rejected = [];
+      for (const d of n.devices.slice(0, 10)) {
+        if (typeof d.pushkey !== 'string') continue;
+        const data = { kind: 'mx', room: String(n.room_id || '').slice(0, 128), call: n.type === 'm.call.invite' ? '1' : '' };
+        if (d.app_id === 'app.intersect.messenger.up') { const r = await upSend(d.pushkey, data); if (r.gone) rejected.push(d.pushkey); continue; }
+        if (d.app_id !== 'app.intersect.messenger' || !hasFcm) { rejected.push(d.pushkey); continue; }
+        const r = await sendFcm(env, d.pushkey, data);
+        if (r.gone) rejected.push(d.pushkey);
+      }
+      return new Response(JSON.stringify({ rejected }), { headers: { 'content-type': 'application/json' } });
+    }
     return env.ASSETS.fetch(request);
   },
 
@@ -613,8 +674,9 @@ export default {
 // Realtime: clients keep a hibernating WebSocket open and get a 1-byte "n" ping when something is waiting.
 // They then fetch /api/messages. Nothing sensitive ever travels over this socket.
 export class Hub {
-  constructor(state) {
+  constructor(state, env) {
     this.state = state;
+    this.env = env;
     this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
   async fetch(request) {
@@ -650,6 +712,8 @@ export class Hub {
     if (m.t === 'sig' && typeof m.sid === 'string' && /^[A-Za-z0-9_-]{8,48}$/.test(m.sid) && typeof m.d === 'string') {
       const out = { t: 'sig', conv, sid: m.sid, d: m.d };
       for (const t of targets) send(t, out);
+      // nobody is connected for an incoming call: wake the phone through Firebase
+      if (m.ring === true && targets.length === 0) this.state.waitUntil((async () => { try { const to = isAdmin ? conv : await getAdminName(this.env); if (to) await pushDevices(this.env, to, { kind: 'call', conv: isAdmin ? me : conv }); } catch {} })());
       if (m.echo) for (const t of this.state.getWebSockets(me)) if (t !== ws) send(t, { ...out, echo: true }); // e.g. "answered on another device"
     }
   }

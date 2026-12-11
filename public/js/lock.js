@@ -70,7 +70,7 @@ export async function sealKeys(key) {
     } catch {}
   }
   const kv = {};   // the login itself (Intersect session token, Matrix access token) is locked too
-  for (const n of ['session', 'matrix', 'profile', 'periods', 'mxrooms', 'mxinvites', 'mxRoomNames', 'mxmutes', 'mxav']) { const v = await db.kvGet(n); if (v) kv[n] = v; }
+  for (const n of ['session', 'companion', 'matrix', 'profile', 'periods', 'mxrooms', 'mxinvites', 'mxRoomNames', 'mxmutes', 'mxav']) { const v = await db.kvGet(n); if (v) kv[n] = v; }
   if (done.length || Object.keys(kv).length) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, te.encode(JSON.stringify({ keys: plain, kv }))));

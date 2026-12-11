@@ -12,5 +12,9 @@ export const SCHEMA = [
  "CREATE TABLE IF NOT EXISTS google_ids ( sub TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_set INTEGER NOT NULL DEFAULT 0 )",
  "CREATE TABLE IF NOT EXISTS tokens ( username TEXT NOT NULL, verifier TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (username, verifier) )",
  "CREATE TABLE IF NOT EXISTS echoes ( id TEXT PRIMARY KEY, conv TEXT NOT NULL, body TEXT NOT NULL, r2_key TEXT, created_at INTEGER NOT NULL )",
- "CREATE TABLE IF NOT EXISTS kv ( k TEXT PRIMARY KEY, v TEXT NOT NULL )"
+ "CREATE TABLE IF NOT EXISTS fcm_tokens ( token TEXT PRIMARY KEY, username TEXT NOT NULL, created_at INTEGER NOT NULL )",
+ "CREATE INDEX IF NOT EXISTS idx_fcm_user ON fcm_tokens (username)",
+ "CREATE TABLE IF NOT EXISTS kv ( k TEXT PRIMARY KEY, v TEXT NOT NULL )",
+ "CREATE TABLE IF NOT EXISTS up_endpoints ( endpoint TEXT PRIMARY KEY, username TEXT NOT NULL, created_at INTEGER NOT NULL )",
+ "CREATE INDEX IF NOT EXISTS idx_up_user ON up_endpoints (username)"
 ];

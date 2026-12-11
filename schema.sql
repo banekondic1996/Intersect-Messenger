@@ -71,7 +71,22 @@ CREATE TABLE IF NOT EXISTS echoes (
 );
 
 -- Small server-side key/value store (auto-generated Web Push keys live here when no VAPID secret is set).
+CREATE TABLE IF NOT EXISTS fcm_tokens (
+  token      TEXT PRIMARY KEY,
+  username   TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fcm_user ON fcm_tokens (username);
+
 CREATE TABLE IF NOT EXISTS kv (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
+
+-- UnifiedPush endpoints of the Android app (optional alternative to Firebase)
+CREATE TABLE IF NOT EXISTS up_endpoints (
+  endpoint TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_up_user ON up_endpoints (username);
