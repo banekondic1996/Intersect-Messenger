@@ -102,27 +102,22 @@ public class IntersectNativePlugin extends Plugin {
         call.resolve();
     }
 
-    // ---------------------------------------------------------------- notifications (never contain message text)
+    // ---------------------------------------------------------------- 10-minute check (no foreground service)
+    @PluginMethod
+    public void pollStart(PluginCall call) {
+        ctx().stopService(new Intent(ctx(), KeepAliveService.class));
+        PollReceiver.start(ctx(), call.getString("cfg", "{}"));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void pollStop(PluginCall call) { PollReceiver.stop(ctx()); call.resolve(); }
+
+    // ---------------------------------------------------------------- notifications
     @PluginMethod
     public void notify(PluginCall call) {
-        NotificationManager nm = (NotificationManager) ctx().getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(MSG_CHANNEL) == null) {
-            NotificationChannel ch = new NotificationChannel(MSG_CHANNEL, "Messages", NotificationManager.IMPORTANCE_HIGH);
-            ch.enableVibration(true);
-            nm.createNotificationChannel(ch);
-        }
-        String title = call.getString("title", "Intersect Messenger");
-        String body = call.getString("body", "New message");
-        String tag = call.getString("tag", "");
-        Intent open = new Intent(ctx(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(ctx(), 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26
-            ? new android.app.Notification.Builder(ctx(), MSG_CHANNEL) : new android.app.Notification.Builder(ctx());
-        b.setContentTitle(title).setContentText(body).setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentIntent(pi).setAutoCancel(true);
-        if (Build.VERSION.SDK_INT < 26) b.setPriority(android.app.Notification.PRIORITY_HIGH).setDefaults(android.app.Notification.DEFAULT_ALL);
-        try { nm.notify(tag.hashCode(), b.build()); call.resolve(); }   // same tag = one notification per chat
-        catch (SecurityException e) { call.reject("no permission"); }
+        Notifier.showMessage(ctx(), call.getString("title", "Intersect Messenger"), call.getString("body", "New message"), call.getString("tag", ""));
+        call.resolve();
     }
 
     @PluginMethod
@@ -130,6 +125,46 @@ public class IntersectNativePlugin extends Plugin {
         ((NotificationManager) ctx().getSystemService(Context.NOTIFICATION_SERVICE)).cancelAll();
         call.resolve();
     }
+
+    // ---------------------------------------------------------------- Firebase (configured by the page from the server's /api/config)
+    static void tokenChanged(String token) {
+        if (inst != null) { JSObject o = new JSObject(); o.put("token", token); inst.notifyListeners("fcmToken", o, true); }
+    }
+
+    /** The Firebase token, or a rejection when this APK was built without google-services.json (then the app uses UnifiedPush). */
+    @PluginMethod
+    public void fcmToken(PluginCall call) {
+        if (!Firebase.available(ctx())) { call.reject("no firebase in this build"); return; }
+        try {
+            com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken().addOnCompleteListener(t -> {
+                if (!t.isSuccessful() || t.getResult() == null) { Exception ex = t.getException(); call.reject("Google did not give this phone a token: " + (ex == null ? "unknown" : ex.getClass().getSimpleName() + " " + ex.getMessage())); return; }
+                JSObject o = new JSObject(); o.put("token", t.getResult()); call.resolve(o);
+            });
+        } catch (Throwable e) { call.reject("Firebase failed: " + e); }
+    }
+
+    // ---------------------------------------------------------------- UnifiedPush
+    static void upEndpointChanged(String endpoint) {
+        if (inst != null) { JSObject o = new JSObject(); o.put("endpoint", endpoint); inst.notifyListeners("upEndpoint", o, true); }
+    }
+
+    @PluginMethod
+    public void upDistributors(PluginCall call) {
+        JSArray arr = new JSArray();
+        for (String[] d : UnifiedPush.distributors(ctx())) { JSObject o = new JSObject(); o.put("pkg", d[0]); o.put("label", d[1]); arr.put(o); }
+        JSObject r = new JSObject(); r.put("list", arr); r.put("current", UnifiedPush.distributor(ctx())); r.put("endpoint", UnifiedPush.endpoint(ctx()));
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void upRegister(PluginCall call) {
+        String d = call.getString("distributor", "");
+        if (d.isEmpty() || !UnifiedPush.register(ctx(), d)) { call.reject("could not reach the distributor"); return; }
+        JSObject r = new JSObject(); r.put("endpoint", UnifiedPush.endpoint(ctx())); call.resolve(r);   // the real endpoint arrives later as an "upEndpoint" event
+    }
+
+    @PluginMethod
+    public void upUnregister(PluginCall call) { UnifiedPush.unregister(ctx()); call.resolve(); }
 
     // ---------------------------------------------------------------- privacy cover (screen lock)
     @PluginMethod
@@ -146,42 +181,15 @@ public class IntersectNativePlugin extends Plugin {
     }
 
     // ---------------------------------------------------------------- incoming call: full-screen alert brings the app to the front
-    private static final String CALL_CHANNEL = "calls";
-    private static final int CALL_ID = 4242;
-
     @PluginMethod
     public void incomingCall(PluginCall call) {
-        NotificationManager nm = (NotificationManager) ctx().getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CALL_CHANNEL) == null) {
-            NotificationChannel ch = new NotificationChannel(CALL_CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH);
-            ch.setSound(android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE),
-                    new android.media.AudioAttributes.Builder()
-                            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build());
-            ch.enableVibration(true);
-            ch.setVibrationPattern(new long[] { 0, 800, 600, 800, 600, 800, 600 });
-            ch.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
-            nm.createNotificationChannel(ch);
-        }
-        String name = call.getString("name", "Someone");
-        Intent open = new Intent(ctx(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(ctx(), 1, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26
-            ? new android.app.Notification.Builder(ctx(), CALL_CHANNEL) : new android.app.Notification.Builder(ctx());
-        b.setContentTitle(name).setContentText("Incoming call").setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setCategory(android.app.Notification.CATEGORY_CALL).setOngoing(true).setAutoCancel(true)
-            .setContentIntent(pi).setFullScreenIntent(pi, true);
-        if (Build.VERSION.SDK_INT < 26) b.setPriority(android.app.Notification.PRIORITY_MAX).setDefaults(android.app.Notification.DEFAULT_ALL);
-        try { nm.notify(CALL_ID, b.build()); } catch (SecurityException ignored) {}
-        // when the app is already running in the background this also tries to bring it forward directly
-        try { ctx().startActivity(open); } catch (Exception ignored) {}
+        Notifier.showCall(ctx(), call.getString("name", "Someone"));
         call.resolve();
     }
 
     @PluginMethod
     public void callCancel(PluginCall call) {
-        ((NotificationManager) ctx().getSystemService(Context.NOTIFICATION_SERVICE)).cancel(CALL_ID);
+        Notifier.cancelCall(ctx());
         call.resolve();
     }
 

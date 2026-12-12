@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Intersect Messenger</title>
+  <meta name="description" content="Private end-to-end encrypted messenger">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0b0d14">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Intersect">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body data-bg="aurora">
+  <div id="bg" aria-hidden="true">
+    <div class="orbs"><i></i><i></i><i></i></div>
+    <div class="pat" data-p="aurora"></div>
+  </div>
+  <div id="root"></div>
+  <script>
+    // If the app does not start (blank screen), show why instead of leaving only the background.
+    (function () {
+      var log = [];
+      window.addEventListener('error', function (e) { log.push('error: ' + (e.message || e.type) + (e.filename ? ' @ ' + e.filename + ':' + e.lineno : '')); });
+      window.addEventListener('unhandledrejection', function (e) { log.push('promise: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason)); });
+      setTimeout(function () {
+        var r = document.getElementById('root');
+        if ((r && r.childNodes.length) || document.querySelector('.lockscr')) return;   // started, or waiting for the PIN
+        function show(extra) {
+          var pre = document.createElement('pre');
+          pre.style.cssText = 'position:fixed;inset:0;margin:0;padding:16px;overflow:auto;white-space:pre-wrap;background:#fff;color:#900;font:12px monospace;z-index:99999';
+          pre.textContent = 'Intersect did not start.\n' + (extra ? extra + '\n' : '') + log.join('\n') + '\n\n' + navigator.userAgent + '\nCapacitor: ' + typeof window.Capacitor + '  secure: ' + window.isSecureContext + '  crypto.subtle: ' + !!(window.crypto && crypto.subtle) + '  indexedDB: ' + !!window.indexedDB;
+          document.body.appendChild(pre);
+        }
+        import('/js/app.js').then(function () { setTimeout(function () { if (!r.childNodes.length) show('The page loaded but drew nothing.'); }, 1500); }, function (e) { show('Loading the app failed: ' + (e && (e.stack || e.message) || e)); });
+      }, 5000);
+    })();
+  </script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

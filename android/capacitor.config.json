@@ -1,0 +1,7 @@
+{
+  "appId": "app.intersect.messenger",
+  "appName": "Intersect Messenger",
+  "webDir": "public",
+  "server": { "androidScheme": "https" },
+  "android": { "allowMixedContent": false }
+}

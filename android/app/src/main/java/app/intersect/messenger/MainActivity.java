@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
     /** Set from the page when the screen lock is on: hide the app in the task switcher and cover it while in the background. */
     static volatile boolean privacy = false;
     static MainActivity current;
+    static volatile boolean foreground = false;
     private View cover;
 
     void applyPrivacy() {
@@ -70,11 +71,13 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        foreground = true;
         if (cover != null) new Handler(Looper.getMainLooper()).postDelayed(this::uncover, 1500);   // safety: never stay covered
     }
 
     @Override
     public void onPause() {
+        foreground = false;
         if (privacy) cover();
         super.onPause();
         // Keep the page running in the background (websocket, Matrix sync) while the foreground service holds the process alive.
