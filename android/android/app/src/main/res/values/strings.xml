@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Intersect Messenger</string>
+    <string name="title_activity_main">Intersect Messenger</string>
+    <string name="package_name">app.intersect.messenger</string>
+    <string name="custom_url_scheme">app.intersect.messenger</string>
+</resources>

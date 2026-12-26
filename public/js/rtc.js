@@ -147,7 +147,8 @@ export function createRtc(env) {
 
   function incomingCall(conv, sid, o) {
     ring = { kind: 'call', conv, sid, o: { video: !!o.video, sdp: String(o.sdp || '') } };
-    ringUI(ring, `${env.name(conv)} is calling…`, o.video ? 'Video call' : 'Voice call', acceptCall);
+    const block = env.callBlock && env.callBlock(); // e.g. Matrix-only Android app without an Intersect server
+    ringUI(ring, `${env.name(conv)} is calling…`, block || (o.video ? 'Video call' : 'Voice call'), block ? () => toast(block, 6000) : acceptCall);
     if (native && document.hidden) nat.incomingCall(env.name(conv));   // full-screen alert so the app comes to the front
   }
   async function acceptCall() {

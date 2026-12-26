@@ -10,6 +10,7 @@ import { LIMITS, fmtSize, compressImage, makeAvatar, videoMeta, VoiceRecorder, k
 import { applyVkb, resetKeyboardFocus, keyboardOpen, hideKeyboard } from './vkb.js';
 import { createMatrix } from './matrix.js';
 import { createRtc } from './rtc.js';
+import { editImage, editorActive, editorCancel } from './storyedit.js';
 
 const ua = navigator.userAgent;
 const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -162,6 +163,14 @@ const ACC_KEY = 'intersect_accounts';
 const accList = () => { try { return JSON.parse(localStorage.getItem(ACC_KEY) || '[]'); } catch { return []; } };
 const accStore = (l) => { try { localStorage.setItem(ACC_KEY, JSON.stringify(l)); } catch {} };
 const accSame = (a, b) => a.kind === b.kind && a.name === b.name && (a.server || '') === (b.server || '');
+// "Remember passwords" (Accounts sheet, on by default): the password stays on this device so switching accounts is one tap
+const PW_KEY = 'intersect_accpw', PWON_KEY = 'intersect_rememberpw';
+const pwOn = () => { try { return localStorage.getItem(PWON_KEY) !== '0'; } catch { return true; } };
+const pwKey = (a) => [a.kind, a.name, a.server || ''].join('|');
+const pwAll = () => { try { return JSON.parse(localStorage.getItem(PW_KEY) || '{}'); } catch { return {}; } };
+const pwStore = (o) => { try { localStorage.setItem(PW_KEY, JSON.stringify(o)); } catch {} };
+function rememberPw(kind, name, server, pw) { if (!pwOn() || !pw) return; const o = pwAll(); o[pwKey({ kind, name, server })] = pw; pwStore(o); }
+function forgetPw(a) { const o = pwAll(); delete o[pwKey(a)]; pwStore(o); }
 function rememberAccount(kind, name, server, display, avatar) {
   const a = { kind, name, server: server || '', display: display || name, avatar: typeof avatar === 'string' && avatar.startsWith('data:') && avatar.length < 40000 ? avatar : '' };
   accStore([a, ...accList().filter((x) => !accSame(x, a))].slice(0, 12));
@@ -181,7 +190,8 @@ function openAccounts() {
         isCur && h('span', { html: ic.check || '✓' }));
       longPress(row, () => confirmRemoveAccount(a, draw));
       return row;
-    }), h('div', { class: 'muted', style: { fontSize: '12px', margin: '8px 2px' } }, list.length ? 'Hold an account to remove it from this list.' : 'No accounts yet.'),
+    }), h('label', { class: 'list-row', style: { gap: '10px', cursor: 'pointer' } }, h('input', { type: 'checkbox', checked: pwOn(), onchange: (e) => { try { localStorage.setItem(PWON_KEY, e.target.checked ? '1' : '0'); } catch {} if (!e.target.checked) pwStore({}); } }), h('span', {}, 'Remember passwords on this device (switch accounts without typing them)')),
+      h('div', { class: 'muted', style: { fontSize: '12px', margin: '8px 2px' } }, list.length ? 'Hold an account to remove it from this list.' : 'No accounts yet.'),
       h('button', { class: 'btn', style: { width: '100%' }, onclick: () => { sh.close(); addAccount(); } }, 'Add new account'));
   };
   const sh = openSheet('Accounts', body, { center: true });
@@ -192,11 +202,19 @@ function confirmRemoveAccount(a, redraw) {
     h('p', {}, (a.display || a.name) + ' is removed from this list only. The account itself is not deleted, and you can add it again by logging in.'),
     h('div', { class: 'row-flex', style: { marginTop: '10px' } },
       h('button', { class: 'btn ghost', style: { flex: 1 }, onclick: () => sh.close() }, 'Cancel'),
-      h('button', { class: 'btn danger', style: { flex: 1 }, onclick: () => { accStore(accList().filter((x) => !accSame(x, a))); sh.close(); redraw && redraw(); } }, 'Remove'))), { center: true });
+      h('button', { class: 'btn danger', style: { flex: 1 }, onclick: () => { accStore(accList().filter((x) => !accSame(x, a))); forgetPw(a); sh.close(); redraw && redraw(); } }, 'Remove'))), { center: true });
 }
 // Switching = log out of the current account, then open the login for the chosen one with the name filled in (password is asked again)
 async function switchTo(a) {
-  if (S.me) await logout();
+  const pw = pwOn() ? pwAll()[pwKey(a)] : null;
+  if (S.me) { toast('Switching account…'); await logout(); }
+  if (pw) { // remembered password: log straight in
+    try {
+      if (a.kind === 'matrix') { await mx.login(a.name, pw, a.server || ''); return startMatrixOnly(); }
+      if (native && a.server) setBase(a.server);
+      return await doLogin(a.name, pw, null, {});
+    } catch (ex) { toast('Saved password did not work, enter it again'); forgetPw(a); }
+  }
   if (a.kind === 'matrix') return openMatrixLogin(null, { standalone: true, prefill: { user: a.name, hs: a.server } });
   if (native && a.server) setBase(a.server);
   loginPrefill = { user: a.name }; showLogin();
@@ -359,6 +377,7 @@ async function doLogin(username, password, setupKey, { keepMatrix = false } = {}
     if (!info.me.isAdmin) await db.keySet(u, key);
     await startApp(info);
     rememberAccount('intersect', u, getBase(), info.me.displayName, info.me.avatar);
+    rememberPw('intersect', u, getBase(), password);
   } catch (e) { setCreds(null); throw e; }
 }
 
@@ -390,13 +409,13 @@ async function restoreCompanion() {
 async function wipeLocal() {
   try { if (mx.account()) await mx.logout(); } catch {}
   await db.msgsClear(); await db.blobsClear(); await db.keysClear();
-  for (const k of ['companion', 'unread', 'mxOnly', 'mxrooms', 'mxinvites', 'mxmutes', 'mxRoomNames', 'mxav', 'cacheOwner', 'periods']) await db.kvDel(k);
+  for (const k of ['companion', 'unread', 'mxOnly', 'mxrooms', 'mxinvites', 'mxmutes', 'mxRoomNames', 'mxav', 'mxstoryseen', 'cacheOwner', 'periods']) await db.kvDel(k);
   mxRooms = {}; mxInvites = {}; S.unread = {}; periods = null; for (const k in mxAvCache) delete mxAvCache[k];
 }
 
 async function logout(reason = '') {
   const wasMx = !!(S.me && S.me.matrixOnly);
-  if (wasMx) { try { await mx.logout(); } catch {} await db.kvDel('mxOnly'); await db.kvDel('mxrooms'); await db.kvDel('mxinvites'); mxRooms = {}; mxInvites = {}; await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('cacheOwner'); }
+  if (wasMx) { try { await Promise.race([mx.logout(), new Promise((r) => setTimeout(r, 2500))]); } catch {} await db.kvDel('mxOnly'); await db.kvDel('mxrooms'); await db.kvDel('mxinvites'); await db.kvDel('mxstoryseen'); mxStorySeen = {}; mxRooms = {}; mxInvites = {}; await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('cacheOwner'); }
   if (S.me && S.me.isAdmin && getCreds()) await api.deleteDevice().catch(() => {}); // stop holding messages for this device
   try { const reg = await navigator.serviceWorker.getRegistration(); const sub = reg && (await reg.pushManager.getSubscription()); if (sub && getCreds()) { await api.unsubscribe(sub.endpoint).catch(() => {}); await sub.unsubscribe(); } } catch {}
   if (S.ws) { const w = S.ws; S.ws = null; w.onclose = null; w.close(); }
@@ -449,7 +468,7 @@ function handleApiError(e) {
 async function startMatrixOnly() {
   const acc = mx.account(); if (!acc) return showLogin();
   const owner = await db.kvGet('cacheOwner');
-  if (owner && owner !== 'mx:' + acc.userId) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); for (const k of ['mxrooms', 'mxinvites', 'mxmutes', 'mxRoomNames', 'mxav', 'periods']) await db.kvDel(k); mxRooms = {}; mxInvites = {}; periods = null; }
+  if (owner && owner !== 'mx:' + acc.userId) { await db.msgsClear(); await db.blobsClear(); await db.keysClear(); await db.kvDel('unread'); for (const k of ['mxrooms', 'mxinvites', 'mxmutes', 'mxRoomNames', 'mxav', 'mxstoryseen', 'periods']) await db.kvDel(k); mxStorySeen = {}; mxRooms = {}; mxInvites = {}; periods = null; }
   await db.kvSet('cacheOwner', 'mx:' + acc.userId); await db.kvSet('mxOnly', true);
   S.me = { username: 'matrix', displayName: acc.userId, isAdmin: false, matrixOnly: true }; S.peer = null;
   rememberAccount('matrix', acc.userId, acc.hs, acc.userId, '');
@@ -507,15 +526,16 @@ function profileOf(conv) {
 let replyBar, sideEl, headEl, composerEl, drawerEl, menuEl, inputEl, sendBtn, appEl;
 function buildShell() {
   appEl = h('div', { class: 'app admin' });
-  sideEl = h('aside', { class: 'sidebar glass' });
+  sideEl = h('aside', { class: 'sidebar glass' }); wireStoriesSwipe(sideEl);
   appEl.append(sideEl);
   headEl = h('header', { class: 'chat-head glass' });
   V.msgsEl = h('div', { class: 'msgs' });
   V.pinned = true;
   V.forceUntil = 0;
-  V.stick = () => { if (V.pinned || Date.now() < V.forceUntil) { V.pinned = true; V.msgsEl.scrollTop = V.msgsEl.scrollHeight; } };
+  V.stick = () => { if (Date.now() < (V.keepUntil || 0) || (V.replyTo && !S.settings.replyScroll)) { V.pinned = false; return; } if (V.pinned || Date.now() < V.forceUntil) { V.pinned = true; V.msgsEl.scrollTop = V.msgsEl.scrollHeight; } };
   V.msgsEl.addEventListener('scroll', () => {
     V.pinned = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 140;
+    if (V.pinned) hideToBottom();
     if (V.msgsEl.scrollTop < 60) loadMore();
   }, { passive: true });
   // stay glued to the newest message when the keyboard opens, images load or new rows arrive (unless the user scrolled up)
@@ -526,7 +546,7 @@ function buildShell() {
   composerEl = buildComposer();
   const chat = h('main', { class: 'chat' }, headEl, V.msgsEl, composerEl.wrap);
   appEl.append(chat);
-  wireSwipe(chat); wireDrop(chat);
+  wireSwipe(chat); wireDrop(chat); wireReplySwipe(V.msgsEl);
   root.replaceChildren(appEl);
   renderSidebar(); renderHead(null); V.msgsEl.replaceChildren(h('div', { class: 'nochat' }, 'Select a conversation'));
 }
@@ -555,42 +575,60 @@ function previewOf(r) {
 let sideTimer;
 function sideItems() {
   if (!S.me) return [];
-  const rooms0 = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
+  const rooms0 = Object.values(mxRooms).filter((r) => !r.story).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
   if (S.me.isAdmin) return [...S.users, ...rooms0];
   const owner = { username: S.me.username, displayName: (S.peer && S.peer.displayName) || 'Owner', avatar: S.peer && S.peer.avatar };
-  const rooms = Object.values(mxRooms).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
+  const rooms = Object.values(mxRooms).filter((r) => !r.story).map((r) => ({ username: MX + r.id, displayName: r.name || 'Matrix chat', avatar: mxAvOf(r) }));
   return S.settings.hideOwner || S.me.matrixOnly ? rooms : [owner, ...rooms];
 }
-function renderSidebar() { clearTimeout(sideTimer); sideTimer = setTimeout(doRenderSidebar, 40); }
+// chat list header: [Search] [All] [Unread] [Groups]; Search turns into a full-width search field until closed
+let sideQ = '', sideSearching = false, sideFilter = 'all';
+function openSideSearch() { sideSearching = true; renderSidebar(); setTimeout(() => { const i = sideEl && sideEl.querySelector('.side-search input'); if (i) i.focus(); }, 80); }
+function closeSideSearch() { if (!sideSearching) return false; sideSearching = false; sideQ = ''; renderSidebar(); return true; }
+const isGroupConv = (c) => isMx(c) && !!(mxRooms[mxRoomOf(c)] || {}).group;
+function renderSidebar() {
+  for (const r of Object.values(mxRooms)) if (!r.story && (isStoryName(r.rname) || isStoryName(r.name))) { r.story = true; r.group = false; }   // safety net: a story room never shows in the list
+ clearTimeout(sideTimer); sideTimer = setTimeout(doRenderSidebar, 40); }
 async function doRenderSidebar() {
   if (!sideEl) return;
-  const q = (sideEl.querySelector('input')?.value || '').toLowerCase();
+  const q = sideQ.toLowerCase();
   const rows = await Promise.all(sideItems().map(async (u) => ({ u, last: await db.lastMsg(u.username), locked: S.me.isAdmin && !isMx(u.username) && (!(await db.keyGet(u.username)) || noKeyConvs.has(u.username)) })));
   rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0));
   const list = h('div', { class: 'list' });
-  rows.filter((r) => !q || r.u.username.includes(q) || (r.u.displayName || '').toLowerCase().includes(q)).forEach(({ u, last, locked }) => {
+  rows.filter((r) => (!q || r.u.username.includes(q) || (r.u.displayName || '').toLowerCase().includes(q)) && (sideFilter === 'all' || (sideFilter === 'unread' ? (S.unread[r.u.username] || 0) > 0 : isGroupConv(r.u.username)))).forEach(({ u, last, locked }) => {
     const muted = isMuted(u.username);
     const itemBtn = h('button', { class: 'item' + (S.conv === u.username ? ' active' : ''), 'data-conv': u.username, onclick: () => { if (itemBtn._lp) { itemBtn._lp = false; return; } if (Date.now() - sideOpened < 500) return; openConv(u.username); } },
       h('div', { class: 'avwrap', onclick: (e) => { if (u.avatar) { e.stopPropagation(); viewAvatar(u); } } }, avatarEl(u, 50)),
       h('div', { class: 'meta' },
         h('div', { class: 'name' }, h('span', { class: 'nm' }, u.displayName || u.username), h('span', { class: 'time' }, last ? fmtTime(last.ts) : '')),
-        h('div', { class: 'prev' }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, locked ? '🔒 Enter password to unlock' : isMx(u.username) && mxTypingNow(u.username) ? typingEl() : previewOf(last)), h('span', { class: 'row-flex', style: { gap: '4px' } }, muted && h('span', { html: ic.bellOff, style: { opacity: .6, display: 'flex' } }), (S.unread[u.username] || 0) > 0 && h('span', { class: 'badge' }, S.unread[u.username])))));
+        h('div', { class: 'prev' }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, locked ? '🔒 Enter password to unlock' : isMx(u.username) && mxTypingNow(u.username) ? typingEl(u.username) : previewOf(last)), h('span', { class: 'row-flex', style: { gap: '4px' } }, muted && h('span', { class: 'mute-tag' }, 'muted'), (S.unread[u.username] || 0) > 0 && h('span', { class: 'badge' }, S.unread[u.username])))));
     longPress(itemBtn, () => itemMenu(u));
     list.append(itemBtn);
   });
   if (S.me.isAdmin && !S.users.length && !Object.keys(mxRooms).length) list.append(h('div', { class: 'empty' }, 'No users yet. Tap + to create one.'));
-  for (const id of Object.keys(mxInvites)) list.prepend(h('button', { class: 'item invite', onclick: () => openInvite(id) }, h('div', { class: 'avwrap' }, avatarEl({ username: '✉' }, 50)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Invitation from ' + (mxInvites[id].by || 'someone'))), h('div', { class: 'prev' }, 'Tap to accept or decline'))));
-  wireSideTap();
-  const search = sideEl.querySelector('input');
+  for (const id of Object.keys(mxInvites).filter((k) => !mxInvites[k].story)) list.prepend(h('button', { class: 'item invite', onclick: () => openInvite(id) }, h('div', { class: 'avwrap' }, avatarEl({ username: '✉' }, 50)), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Invitation from ' + (mxInvites[id].by || 'someone'))), h('div', { class: 'prev' }, 'Tap to accept or decline'))));
+  if (sideSearching) {
+    list.prepend(
+      h('button', { class: 'item sq', type: 'button', onclick: () => openDirSearch('rooms') }, h('div', { class: 'avwrap' }, h('div', { class: 'sq-ic', html: ic.users })), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Search rooms')), h('div', { class: 'prev' }, h('span', {}, q ? 'Public Matrix rooms for “' + sideQ + '”' : 'Find public Matrix rooms')))),
+      h('button', { class: 'item sq', type: 'button', onclick: () => openDirSearch('users') }, h('div', { class: 'avwrap' }, h('div', { class: 'sq-ic', html: ic.profile })), h('div', { class: 'meta' }, h('div', { class: 'name' }, h('span', { class: 'nm' }, 'Search users')), h('div', { class: 'prev' }, h('span', {}, q ? 'Matrix users for “' + sideQ + '”' : 'Find people on Matrix')))));
+  }
+  wireSideTap(); wirePullRefresh();
+  const search = sideEl.querySelector('.side-search input');
   const keep = search && document.activeElement === search;
   sideEl.replaceChildren(
-    h('div', { class: 'side-head' }, (() => { const d = h('div', { onclick: () => { if (!d._lp) openSettings(); }, style: { cursor: 'pointer' } }, avatarEl(S.me, 38)); longPress(d, openAccounts); return d; })(), h('h2', {}, 'Intersect Messenger'),
+    h('div', { class: 'side-head' }, (() => { const d = h('div', { onclick: () => { if (!d._lp) openStories(); }, style: { cursor: 'pointer' } }, avatarEl(S.me, 38)); onHold(d, () => { d._lp = true; setTimeout(() => { d._lp = false; }, 700); openAccounts(); }); return d; })(), h('h2', {}, 'Intersect Messenger'),
       h('button', { class: 'icon-btn', 'aria-label': 'Add chat', html: ic.userPlus, onclick: () => (mxEnabled() || S.me.isAdmin ? openAddChat() : toast('Not available here')) }),
       h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: sideMenu })),
-    h('div', { class: 'side-search' }, h('input', { class: 'input', placeholder: 'Search', value: q, oninput: renderSidebar })),
-    list);
+    sideSearching
+      ? h('div', { class: 'side-search' }, h('input', { class: 'input', placeholder: 'Search', value: sideQ, autocomplete: 'off', oninput: (e) => { sideQ = e.target.value; renderSidebar(); }, onkeydown: (e) => { if (e.key === 'Escape') closeSideSearch(); } }),
+          h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close search', html: ic.back, onclick: closeSideSearch }))
+      : h('div', { class: 'side-tools' },
+          ...[['all', 'All'], ['unread', 'Unread'], ['groups', 'Groups']].map(([k, l]) => h('button', { class: 'side-fbtn' + (sideFilter === k ? ' on' : ''), type: 'button', onclick: () => { sideFilter = k; renderSidebar(); } }, l)),
+          h('button', { class: 'side-sbtn', type: 'button', onclick: openSideSearch, html: ic.search + '<span>Search</span>' })),
+    list,
+    );
   syncCycleBtn();
-  if (keep) { const i = sideEl.querySelector('input'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+  if (keep) { const i = sideEl.querySelector('.side-search input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }
   updateBadge();
 }
 // The list is re-rendered often (sync, unread counts). A tap whose button was replaced between press and release never became a
@@ -651,7 +689,7 @@ function renderHead(conv) {
   headEl.replaceChildren(...[
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', html: ic.back, onclick: () => history.back() }),
     h('div', { onclick: () => viewAvatar(p), style: { cursor: 'zoom-in' }, 'aria-label': 'View profile picture' }, avatarEl(p, 40)),
-    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title', onclick: () => setTimeout(() => marquee(headEl.querySelector('.title')), 40) }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (mxTypingNow(conv) ? typingEl() : showUn ? mxIdOf(conv) : h('span', {}, mxStatus(conv), mt ? ' · ' + mt : null)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? (rtc.isBusy(conv) ? h('span', { class: 'online busy' }, 'busy') : h('span', { class: 'online' }, 'online')) : 'offline')),
+    h('div', { class: 'who', style: S.me.isAdmin || isMx(conv) ? { cursor: 'pointer' } : {}, onclick: (S.me.isAdmin && !isRoom(conv)) || isMx(conv) ? () => { showUn = !showUn; renderHead(conv); } : null }, h('div', { class: 'title', onclick: () => setTimeout(() => marquee(headEl.querySelector('.title')), 40) }, p.displayName || p.username), h('div', { class: 'status' }, isMx(conv) ? (mxTypingNow(conv) ? typingEl(conv) : showUn ? mxIdOf(conv) : h('span', {}, mxStatus(conv), mt ? ' · ' + mt : null)) : showUn && S.me.isAdmin && !isRoom(conv) ? '@' + p.username : mt ? mt : isRoom(conv) ? 'Guest room' : online ? (rtc.isBusy(conv) ? h('span', { class: 'online busy' }, 'busy') : h('span', { class: 'online' }, 'online')) : 'offline')),
     rtc.supported && !isRoom(conv) && !(isMx(conv) && (mxRooms[mxRoomOf(conv)] || {}).group) && h('button', { class: 'icon-btn', 'aria-label': 'Voice call', html: ic.phone, onclick: () => rtc.startCall(conv, false) }),
     h('button', { class: 'icon-btn', 'aria-label': 'Menu', html: ic.dotsV, onclick: (e) => chatMenu(e, conv) })].filter(Boolean));
 }
@@ -705,9 +743,17 @@ document.addEventListener('focusin', (e) => {
 let reopenedInChat = false;
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && appEl && appEl.classList.contains('in-chat')) reopenedInChat = true; });
 // Android hardware Back is handled natively and calls this: true = handled here, false = nothing to close, the app minimizes
+// clicking outside a side panel closes it (computers)
+document.addEventListener('pointerdown', (e) => {
+  const t = e.target; if (!t || !t.closest || t.closest('.stories-btn, .side-head, .sheet-wrap, .pop, .lightbox, .story-view, .ctx-wrap, .lockscr')) return;
+  if (storiesOpen() && !t.closest('.stories-panel')) closeStories();
+  if (mediaPanel && !t.closest('.mpanel') && !isNarrow()) closeMediaPanel();
+}, true);
 window.__nativeBack = () => {
   if (document.querySelector('.lockscr')) return false;
   const sheets = document.querySelectorAll('.sheet-wrap');
+  if (editorActive()) { editorCancel(); return true; }
+  if (!sheets.length && storyEnd) { storyEnd(); return true; }
   if (sheets.length) { const w = sheets[sheets.length - 1]; w.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); return true; }
   if (appEl && appEl.classList.contains('in-chat')) {
     if (dismissTop()) return true;
@@ -716,6 +762,8 @@ window.__nativeBack = () => {
     return !leave;   // reopened after minimizing: close the chat and leave the app too
   }
   if (keyboardOpen()) { hideKeyboard(); return true; }
+  if (storiesOpen()) return closeStories();
+  if (sideSearching) return closeSideSearch();
   return false;
 };
 let ignorePop = false, swipeBack = false; // swipeBack: a swipe to the chat list leaves the chat in one go (keyboard included)
@@ -732,7 +780,7 @@ window.addEventListener('popstate', () => {
 });
 function stopMedia() { try { if (audio) audio.pause(); V.msgsEl && V.msgsEl.querySelectorAll('video, audio').forEach((m) => m.pause()); } catch {} }
 function closeChat() {
-  reopenedInChat = false;
+  reopenedInChat = false; hideToBottom();
   stopMedia();
   closeSearch(); closeMediaPanel();
   appEl.classList.remove('in-chat'); S.conv = null; V.conv = null;
@@ -753,25 +801,45 @@ async function renderChat() {
   V.pinned = true; m.scrollTop = m.scrollHeight;
   requestAnimationFrame(() => { V.stick(); setTimeout(V.stick, 250); });
   updateSendBar();
+  if (isMx(V.conv)) setTimeout(() => { if (V.conv && V.msgsEl.scrollHeight <= V.msgsEl.clientHeight + 80) loadMore(); }, 300);   // short chat: fetch older messages right away
 }
 const helloEl = () => h('div', { class: 'hello', id: 'hello' }, isMx(V.conv) ? 'Matrix chat. Messages are readable by the Matrix servers unless you set a chat password (⋮ menu).' : '🔒 Messages are encrypted on your device with your shared password. Nobody else can read them.');
 let loadingMore = false;
-async function loadMore() {
-  if (loadingMore || !V.conv || V.count > 5000) return;
-  const total = V.msgsEl.querySelectorAll('.row').length;
-  if (total < V.count / 3) return;
-  loadingMore = true;
-  const before = V.msgsEl.scrollHeight;
-  const next = V.count + 120;
-  const recs = await db.msgsByConv(V.conv, next);
-  if (recs.length > V.recs.size) {
-    V.count = next;
-    V.msgsEl.replaceChildren(h('div', { class: 'spacer' }));
-    V.lastRec = null; V.recs.clear();
-    recs.forEach((r) => addRow(r));
-    V.msgsEl.scrollTop = V.msgsEl.scrollHeight - before;
+async function mxLoadOlder(roomId) {   // 40 older messages from the server, stored like any other message
+  const r = mxRooms[roomId]; if (!r || r.noMore) return 0;
+  const conv = MX + roomId, before = (await db.msgsByConv(conv, 100000)).length;
+  for (let tries = 0; tries < 5; tries++) {
+    let j; try { j = await mx.historyPage(roomId, r.prevTok, 40); } catch { return 0; }
+    const evs = (j.chunk || []).slice().reverse();
+    if (!evs.length || !j.end) { r.noMore = true; break; }
+    r.prevTok = j.end;
+    for (const ev of evs) { try { await mxIncoming(roomId, ev, true); } catch {} }
+    const now = (await db.msgsByConv(conv, 100000)).length;
+    if (now > before) { await mxSave(); return now - before; }
   }
-  loadingMore = false;
+  await mxSave(); return 0;
+}
+async function loadMore() {
+  if (loadingMore || !V.conv) return;
+  loadingMore = true;
+  const conv = V.conv;
+  try {
+    const total = V.msgsEl.querySelectorAll('.row').length;
+    let recs = null, next = V.count;
+    if (total >= V.count / 3 && V.count <= 5000) { next = V.count + 120; recs = await db.msgsByConv(conv, next); }
+    if ((!recs || recs.length <= V.recs.size) && isMx(conv)) {   // nothing older on this device: ask the server, 40 at a time
+      const added = await mxLoadOlder(mxRoomOf(conv));
+      if (added) { next = V.recs.size + added + 5; recs = await db.msgsByConv(conv, next); }
+    }
+    if (conv === V.conv && recs && recs.length > V.recs.size) {
+      const before = V.msgsEl.scrollHeight;
+      V.count = Math.max(next, recs.length);
+      V.msgsEl.replaceChildren(h('div', { class: 'spacer' }));
+      V.lastRec = null; V.recs.clear();
+      recs.forEach((r) => addRow(r));
+      V.msgsEl.scrollTop = V.msgsEl.scrollHeight - before;
+    }
+  } finally { loadingMore = false; }
 }
 
 // A "unit" is one message, or an album (several photos sent together share a group id and render as one swipeable bubble).
@@ -789,7 +857,7 @@ function addRow(rec, { animate = null } = {}) {
   if (prev && prev.mine !== rec.mine && !newDay) row.classList.add('gap-top');
   m.append(row);
   V.lastRec = rec;
-  if (animate) {
+  if (animate && Date.now() >= (V.keepUntil || 0)) {   // (not while replying with auto-scroll off: that is where the jump to the newest message came from)
     m.scrollTop = m.scrollHeight;
     flyIn(row.querySelector('.bubble'), animate);
   }
@@ -845,7 +913,33 @@ async function urlFor(id) {
 const hash = (s) => { let x = 2166136261; for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); } return x >>> 0; };
 const EMOJI_ONLY = /^(?:\p{Extended_Pictographic}[\u{FE0F}\u{200D}\p{Extended_Pictographic}\u{1F3FB}-\u{1F3FF}]*\s*){1,3}$/u;
 
-let audio = null, audioId = null;
+let audio = null, audioId = null, earActive = false;
+// optional setting: play voice messages through the earpiece (communication audio mode only while they play)
+function earOn(on) {
+  if (!native || (audio && audio._native)) return;
+  if (on && S.settings.earpiece && !earActive) { earActive = true; nat.callMode(true); nat.setRoute('earpiece'); }
+  else if (!on && earActive) { earActive = false; nat.callMode(false); }
+}
+// Audio-like wrapper around the native earpiece player (same members voiceEl uses)
+async function nativeVoice(id) {
+  const blob = await db.blobGet(id); if (!blob) return null;
+  const a = { _native: true, paused: true, currentTime: 0, duration: 0, ontimeupdate: null, onplay: null, onpause: null, onended: null, _t: null, _blob: blob, _started: false };
+  const poll = async () => {
+    const st = await nat.voiceControl('state'); if (!st) return;
+    if (st.dur > 0) a.duration = st.dur / 1000;
+    if (st.pos != null) a.currentTime = st.pos / 1000;
+    a.ontimeupdate && a.ontimeupdate();
+    if (st.ended) { clearInterval(a._t); a.paused = true; a._started = false; a.currentTime = 0; a.onended && a.onended(); }
+  };
+  a.play = async () => {
+    if (!a._started) { await nat.voicePlay(a._blob, Math.round(a.currentTime * 1000)); a._started = true; }
+    else await nat.voiceControl('resume');
+    a.paused = false; a.onplay && a.onplay(); clearInterval(a._t); a._t = setInterval(poll, 200);
+  };
+  a.pause = () => { if (a.paused) return; a.paused = true; clearInterval(a._t); nat.voiceControl(a._started ? 'pause' : 'stop'); if (!a._started) return; a.onpause && a.onpause(); };
+  Object.defineProperty(a, 'seek', { value: (sec) => { a.currentTime = sec; if (a._started) nat.voiceControl('seek', { pos: Math.round(sec * 1000) }); } });
+  return a;
+}
 function voiceEl(rec) {
   const bars = Array.from({ length: 30 }, (_, i) => h('i', { style: { height: 25 + (hash(rec.id + i) % 75) + '%' } }));
   const pbtn = h('button', { class: 'pbtn', html: ic.play, 'aria-label': 'Play' });
@@ -858,14 +952,19 @@ function voiceEl(rec) {
     if (audio) audio.pause();
     const u = await urlFor(rec.id);
     if (!u) return toast('Voice message expired');
-    audio = new Audio(u); audioId = rec.id;
+    audio = null;
+    if (native && S.settings.earpiece) { // earpiece: played natively with the voice-call audio usage (the WebView can't use the earpiece)
+      const nv = await nativeVoice(rec.id); if (nv) audio = nv;
+    }
+    if (!audio) audio = new Audio(u);
+    audioId = rec.id;
     audio.ontimeupdate = () => { paint(audio.currentTime / (audio.duration || rec.dur || 1)); dur.textContent = fmtDur(audio.currentTime); };
-    audio.onplay = () => (pbtn.innerHTML = ic.pause);
-    audio.onpause = () => (pbtn.innerHTML = ic.play);
-    audio.onended = () => { paint(0); dur.textContent = fmtDur(rec.dur || 0); pbtn.innerHTML = ic.play; };
-    audio.play().catch(() => toast("Can't play this audio format on this device"));
+    audio.onplay = () => { pbtn.innerHTML = ic.pause; earOn(true); };
+    audio.onpause = () => { pbtn.innerHTML = ic.play; earOn(false); };
+    audio.onended = () => { earOn(false); paint(0); dur.textContent = fmtDur(rec.dur || 0); pbtn.innerHTML = ic.play; };
+    audio.play().catch(() => { if (audio && audio._native) { audio = new Audio(u); audio.ontimeupdate = () => paint(audio.currentTime / (audio.duration || rec.dur || 1)); audio.onplay = () => (pbtn.innerHTML = ic.pause); audio.onpause = () => (pbtn.innerHTML = ic.play); audio.onended = () => { paint(0); pbtn.innerHTML = ic.play; }; return audio.play().catch(() => toast("Can't play this audio format on this device")); } toast("Can't play this audio format on this device"); });
   });
-  bar.addEventListener('click', (e) => { if (audio && audioId === rec.id && audio.duration) { const r = bar.getBoundingClientRect(); audio.currentTime = ((e.clientX - r.left) / r.width) * audio.duration; } });
+  bar.addEventListener('click', (e) => { if (audio && audioId === rec.id && audio.duration) { const r = bar.getBoundingClientRect(); const t = ((e.clientX - r.left) / r.width) * audio.duration; if (audio._native) audio.seek(t); else audio.currentTime = t; } });
   return h('div', { class: 'voice' }, pbtn, bar, dur);
 }
 
@@ -972,8 +1071,11 @@ function locEl(rec) {
 function rowFor(bubble, rec, gap, extra = {}) {
   attachPress(bubble, rec);
   if (rec.reply) bubble.prepend(quoteEl(rec));
-  if (rec.nick && !rec.mine) bubble.prepend(h('div', { class: 'nick' }, rec.nick));
-  const row = h('div', { class: 'row ' + (rec.mine ? 'mine' : 'theirs') + (gap ? ' gap-top' : ''), 'data-id': rec.id, ...extra }, bubble);
+  const grp = !rec.mine && rec.sender && isMx(rec.conv) && mxRooms[mxRoomOf(rec.conv)] && mxRooms[mxRoomOf(rec.conv)].group;
+  if ((rec.nick || grp) && !rec.mine) bubble.prepend(h('div', { class: 'nick' }, grp ? mxShort(rec.sender) : rec.nick));
+  if (rec.redacted) bubble.classList.add('redacted');
+  const row = h('div', { class: 'row ' + (rec.mine ? 'mine' : 'theirs') + (gap ? ' gap-top' : '') + (grp ? ' has-sav' : ''), 'data-id': rec.id, ...extra }, bubble);
+  if (grp) { const av = mxUserAv(rec.sender, 30); av.classList.add('sav'); onHold(av, () => mxUserMenu(av, rec.sender, mxRoomOf(rec.conv))); row.prepend(av); }
   fadeWire(bubble, rec);
   if (rec.type === 'media' && rec.kind === 'image' && rec.status !== 'sending') { // heart button sits beside the photo, vertically centred
     const hearted = Object.values(rec.liked_by || {}).includes(quickRx()[0]);
@@ -1003,6 +1105,16 @@ function buildAlbumRow(rec, gap) {
     count.textContent = `${i + 1}/${gn}`;
     dots.querySelectorAll('i').forEach((d, k) => d.classList.toggle('on', k === i));
   }, { passive: true });
+  { // a short or quick swipe is enough to change photo (the browser's own snapping needs a long drag)
+    let ts = null;
+    track.addEventListener('touchstart', (e) => { ts = e.touches.length === 1 ? { x: e.touches[0].clientX, l: track.scrollLeft, t: Date.now() } : null; }, { passive: true });
+    track.addEventListener('touchend', (e) => {
+      if (!ts) return; const o = ts; ts = null;
+      const dx = e.changedTouches[0].clientX - o.x, w = track.clientWidth || 1, dt = Math.max(1, Date.now() - o.t);
+      if (Math.abs(dx) < 14) return;
+      if (Math.abs(dx) > Math.min(40, w * 0.08) || Math.abs(dx) / dt > 0.22) track.scrollTo({ left: Math.max(0, Math.min(gn - 1, Math.round(o.l / w) + (dx < 0 ? 1 : -1))) * w, behavior: 'smooth' });
+    }, { passive: true });
+  }
   const st = mem.map((r) => r.status);
   const status = st.includes('failed') ? 'failed' : st.includes('sending') ? 'sending' : 'sent';
   const prev = h('button', { class: 'alb-nav prev', type: 'button', 'aria-label': 'Previous', html: '‹', onclick: () => track.scrollBy({ left: -track.clientWidth, behavior: 'smooth' }) });
@@ -1103,10 +1215,10 @@ async function openViewer(rec) {
   close.onclick = end;
   lb.addEventListener('wheel', (e) => { e.preventDefault(); zoomTo(sc * (e.deltaY < 0 ? 1.2 : 1 / 1.2)); }, { passive: false });
   // pointer handling: one finger pans (or swipes between photos at 1x), two fingers pinch, double tap zooms
-  const ptrs = new Map(); let startD = 0, startSc = 1, sx = 0, sy = 0, moved = 0, lastTap = 0;
+  const ptrs = new Map(); let startD = 0, startSc = 1, sx = 0, sy = 0, moved = 0, lastTap = 0, tDown = 0;
   lb.addEventListener('pointerdown', (e) => {
     if (e.target.closest('.vnav, .vclose')) return;
-    lb.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, e); moved = 0; sx = e.clientX; sy = e.clientY;
+    lb.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, e); moved = 0; sx = e.clientX; sy = e.clientY; tDown = Date.now();
     if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; startD = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); startSc = sc; }
   });
   lb.addEventListener('pointermove', (e) => {
@@ -1126,7 +1238,7 @@ async function openViewer(rec) {
     ptrs.delete(e.pointerId);
     if (ptrs.size || wasPinch) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
-    if (sc === 1 && dragX) { const go = Math.abs(dx) > lb.clientWidth * 0.2 && Math.abs(dx) > Math.abs(dy); dragX = 0; return show(go ? i + (dx < 0 ? 1 : -1) : i); }
+    if (sc === 1 && dragX) { const dt = Math.max(1, Date.now() - tDown), go = (Math.abs(dx) > Math.min(50, lb.clientWidth * 0.1) || Math.abs(dx) / dt > 0.25) && Math.abs(dx) > Math.abs(dy); dragX = 0; return show(go ? i + (dx < 0 ? 1 : -1) : i); } // a short or quick flick is enough
     if (moved < 8) {
       const now = Date.now();
       if (e.target === img && now - lastTap < 320) { zoomTo(sc > 1 ? 1 : 2.5); lastTap = 0; return; }
@@ -1169,7 +1281,7 @@ function showMsgMenu(rec, el) {
     rec.type !== 'locked' && h('button', { onclick: () => { close(); openForward(rec); } }, h('span', { html: ic.forward }), 'Forward'),
     h('button', { onclick: () => { close(); setPin(rec); } }, h('span', { html: ic.pushpin }), rec.pinned ? 'Unpin' : 'Pin'),
     h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, false); } }, h('span', { html: ic.trash }), 'Delete for me'),
-    rec.mine && h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, true); } }, h('span', { html: ic.trash }), 'Delete for everyone'));
+    (rec.mine || (isMx(rec.conv) && rec.eid && isGroupConv(rec.conv))) && h('button', { class: 'del', onclick: () => { close(); deleteMsg(rec, true); } }, h('span', { html: ic.trash }), rec.mine ? 'Delete for everyone' : 'Delete for everyone (moderator)'));
   const ctx = h('div', { class: 'ctx' }, rx, acts);
   const w = 240;
   let left = rec.mine ? r.right - w : r.left;
@@ -1234,12 +1346,24 @@ async function setReaction(rec, emoji) {
   await db.msgPut(rec); updateRow(rec);
   sendCtrl(rec.conv, { op: 'react', id: rec.id, emoji: next });
 }
+// a message removed from the room stays visible as "Message deleted" (like Element), for everybody
+async function mxTombstone(rec) {
+  const t = { id: rec.id, conv: rec.conv, mine: rec.mine, ts: rec.ts, eid: rec.eid, sender: rec.sender, nick: rec.nick, type: 'text', text: '🚫 Message deleted', redacted: true, status: rec.status, liked_by: {} };
+  await db.msgPut(t); await db.blobDel(rec.id); urls.delete(rec.id);
+  if (V.conv === rec.conv) { const old = V.msgsEl.querySelector(unitSel(rec)); V.recs.set(t.id, t); if (old) replaceUnit(old, t); }
+  renderSidebar();
+}
 async function deleteMsg(rec, everyone) {
   const list = [rec];
   for (const r of list) {
+    if (everyone && isMx(r.conv) && r.eid) {
+      try { await mx.redact(mxRoomOf(r.conv), r.eid); } catch (ex) { toast(r.mine ? 'Could not remove it from the room' : 'You are not allowed to delete this for everyone'); continue; }
+      await mxTombstone(r); continue;
+    }
     if (everyone && r.mine) cancelled.add(r.id);
     await db.msgDelete(r.id); await db.blobDel(r.id); urls.delete(r.id);
     removeRow(r.id);
+    if (everyone && isMx(r.conv) && r.eid) { mx.redact(mxRoomOf(r.conv), r.eid).catch((ex) => toast(r.mine ? 'Could not remove it from the room' : 'You are not allowed to delete this for everyone')); }
     if (everyone && r.mine) { api.retract(r.id).catch(() => {}); sendCtrl(r.conv, { op: 'del', id: r.id }); }
   }
   renderSidebar();
@@ -1285,6 +1409,9 @@ function buildComposer() {
   wrap.style.display = 'none';
   replyBar = h('div', { class: 'replybar glass', style: { display: 'none' } });
   wrap.insertBefore(replyBar, form);
+  toBottomBtn = h('button', { type: 'button', class: 'to-bottom', 'aria-label': 'Scroll to the newest message', html: ic.down, onclick: () => { hideToBottom(); V.pinned = true; V.forceUntil = Date.now() + 500; V.msgsEl.scrollTo({ top: V.msgsEl.scrollHeight, behavior: 'smooth' }); } });
+  toBottomBtn.addEventListener('pointerdown', (e) => e.preventDefault()); // keep the keyboard open
+  wrap.append(toBottomBtn);
   return { wrap, form };
 }
 const menuItem = (icon, label, fn) => h('button', { type: 'button', onclick: () => { menuEl.classList.remove('open'); fn(); } }, h('span', { html: icon, style: { display: 'flex' } }), label);
@@ -1346,10 +1473,14 @@ function gifPanel(kind) {
 
 // ======================================================= sending
 async function addOutgoing(rec) {
+  const keepPlace = rec.mine && V.replyTo && V.replyTo.conv === rec.conv && !S.settings.replyScroll;   // replying with "scroll down when replying" off: stay where you are
+  if (keepPlace) { V.keepUntil = Date.now() + 6000; V.pinned = false; V.forceUntil = 0; }
   if (V.replyTo && V.replyTo.conv === rec.conv && rec.mine) { rec.reply = { id: V.replyTo.id, mineQuoted: V.replyTo.mine, snip: V.replyTo.snip }; clearReply(); }
   await db.msgPut(rec);
-  if (V.conv === rec.conv) { V.pinned = true; V.forceUntil = Date.now() + 5000; // images/GIFs load a moment later; keep following
-    addRow(rec, { animate: 'out' }); V.stick(); }
+  if (V.conv === rec.conv) {
+    if (keepPlace) { V.keepUntil = Date.now() + 6000; V.pinned = false; V.forceUntil = 0; addRow(rec, { animate: 'out' }); showToBottom(); }
+    else { V.pinned = true; V.forceUntil = Date.now() + 5000; // images/GIFs load a moment later; keep following
+      addRow(rec, { animate: 'out' }); V.stick(); } }
   renderSidebar();
   transmit(rec);
 }
@@ -1365,6 +1496,7 @@ async function sendText() {
   if (!(await ensureKey())) return;
   const conv = V.conv;
   if (V.edit) return doEdit(text);
+  if (V.replyTo && !S.settings.replyScroll) { V.keepUntil = Date.now() + 6000; V.pinned = false; V.forceUntil = 0; }   // the composer shrinking must not drag the chat down
   inputEl.value = ''; autoGrow(); syncSend();
   if (textAsImage) {
     // "Text as image": the words never travel as text. They are drawn to a bitmap (WebP if possible), then encrypted like any photo.
@@ -2055,6 +2187,10 @@ function openSettings() {
 
       mx.account() && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Show read receipt'), h('div', { class: 'muted' }, 'Matrix chats: tell people when you read their messages, and show a double checkmark when they read yours.')),
         h('button', { class: 'switch' + (s.mxReceipts !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.mxReceipts !== false), onclick: async () => { s.mxReceipts = s.mxReceipts === false; await saveSettings(); render(); } }, h('i', {}))),
+      h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Scroll down when replying'), h('div', { class: 'muted' }, 'Off (default): the chat stays where it is and a button above the microphone takes you to the newest message.')),
+        h('button', { class: 'switch' + (S.settings.replyScroll ? ' on' : ''), role: 'switch', 'aria-checked': String(!!S.settings.replyScroll), onclick: async () => { S.settings.replyScroll = !S.settings.replyScroll; await saveSettings(); render(); } }, h('i', {}))),
+      native && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Listen voice recordings via earpiece speaker'), h('div', { class: 'muted' }, 'Voice messages play through the phone earpiece (like a call) instead of the loudspeaker.')),
+        h('button', { class: 'switch' + (S.settings.earpiece ? ' on' : ''), role: 'switch', 'aria-checked': String(!!S.settings.earpiece), onclick: async () => { S.settings.earpiece = !S.settings.earpiece; await saveSettings(); render(); } }, h('i', {}))),
       mx.account() && h('div', { class: 'list-row' }, h('div', {}, h('div', { style: { fontWeight: 600 } }, 'Show now typing'), h('div', { class: 'muted' }, 'Matrix chats: show three jumping dots when someone is typing, and let them see when you are.')),
         h('button', { class: 'switch' + (s.mxTyping !== false ? ' on' : ''), role: 'switch', 'aria-checked': String(s.mxTyping !== false), onclick: async () => { s.mxTyping = s.mxTyping === false; await saveSettings(); render(); } }, h('i', {}))),
       h('div', { class: 'sec' }, 'Hidden'),
@@ -2354,7 +2490,381 @@ let mxRooms = {}, mxInvites = {}, mxState = 'off';
 let mxIgnored = new Set(), mxTyping = {}, mxLastRcpt = {}, mxTypingOn = 0, mxTypingT = 0, mxTypingRoom = null;
 const mxPeerOf = (conv) => { const r = mxRooms[mxRoomOf(conv)] || {}; return !r.group && r.peer && /^@/.test(r.peer) ? r.peer : null; };
 const mxTypingNow = (conv) => S.settings.mxTyping !== false && (mxTyping[mxRoomOf(conv)] || []).length > 0;
-const typingEl = () => h('span', { class: 'typing', 'aria-label': 'typing' }, h('i'), h('i'), h('i'));
+const mxNames = {}; // userId -> display name (filled from room members and profiles)
+const mxShort = (u) => mxNames[u] || String(u).replace(/^@/, '').split(':')[0];
+function typingText(conv) {
+  const ids = mxTyping[mxRoomOf(conv)] || [], r = mxRooms[mxRoomOf(conv)];
+  if (!ids.length) return '';
+  if (r && !r.group) return 'typing';
+  const n = ids.map(mxShort);
+  return n.length === 1 ? n[0] + ' is typing' : n.length === 2 ? n[0] + ' and ' + n[1] + ' are typing' : n[0] + ', ' + n[1] + ' and ' + (n.length - 2) + ' more are typing';
+}
+const typingEl = (conv) => h('span', { class: 'typing-wrap' }, h('span', { class: 'typing', 'aria-label': 'typing' }, h('i'), h('i'), h('i')), conv ? h('span', { class: 'typing-who' }, typingText(conv)) : null);
+// per-user profile pictures (group chats show them beside the bubbles)
+const mxUserAvMxc = {}, mxProfAsked = {};
+const mxUserAvOf = (u) => { const m = mxUserAvMxc[u], d = m && mxAvCache[m]; return d && d !== 'pending' && d !== 'fail' ? d : null; };
+function mxNoteAv(u, mxc) {
+  if (!u || !mxc || !/^mxc:\/\//.test(mxc)) return;
+  mxUserAvMxc[u] = mxc;
+  if (mxAvCache[mxc]) return;      // loaded, loading, or failed once this session: never ask again
+  mxAvCache[mxc] = 'pending';
+  mxLoadOwnAvatar(mxc).then((d) => {
+    if (!d) { mxAvCache[mxc] = 'fail'; return; }
+    mxAvCache[mxc] = d;
+    document.querySelectorAll('.avatar[data-u]').forEach((el) => { if (el.dataset.u === u && !el.querySelector('img')) { el.textContent = ''; el.append(h('img', { src: d, alt: '' })); } });
+  }).catch(() => { mxAvCache[mxc] = 'fail'; });
+}
+// a sender's picture is looked up only when one of their messages is on screen (once per person per session)
+function mxWantAv(u) {
+  if (mxUserAvMxc[u] || mxProfAsked[u] || !mx.account()) return;
+  mxProfAsked[u] = true;
+  mx.profileLow(u).then((p) => { if (p && p.displayname && !mxNames[u]) mxNames[u] = p.displayname; if (p && p.avatar_url) mxNoteAv(u, p.avatar_url); }).catch(() => {});
+}
+function mxUserAv(u, size) {
+  mxWantAv(u);
+  const a = avatarEl({ displayName: mxShort(u), avatar: mxUserAvOf(u) }, size); a.dataset.u = u; return a;
+}
+// press and hold (or right-click) an element
+function onHold(el, fn) {
+  let t, sx, sy;
+  const cancel = () => clearTimeout(t);
+  el.addEventListener('pointerdown', (e) => { sx = e.clientX; sy = e.clientY; t = setTimeout(() => { navigator.vibrate && navigator.vibrate(12); fn(); }, 420); });
+  el.addEventListener('pointermove', (e) => { if (Math.hypot(e.clientX - sx, e.clientY - sy) > 9) cancel(); });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((ev) => el.addEventListener(ev, cancel));
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); cancel(); fn(); });
+  el.addEventListener('selectstart', (e) => e.preventDefault());
+}
+async function mxReportUser(roomId, uid) {
+  const reason = prompt('Report ' + mxShort(uid) + ' to the server administrators. What is the problem?', '');
+  if (reason === null) return;
+  try { await mx.report(roomId, uid, reason.trim()); toast('Reported'); } catch (ex) { toast('Could not send the report' + (ex && ex.message ? ': ' + ex.message : '')); }
+}
+async function mxNewChatWith(uid) {
+  try { const c = await mxCreate(uid, ''); openConv(c); } catch (ex) { toast((ex && ex.message) || 'Could not start the chat'); }
+}
+function mxUserMenu(anchor, uid, roomId) {
+  if (!uid || (mx.account() && uid === mx.account().userId)) return;
+  popMenu(anchor, [
+    [ic.userPlus, 'New chat', () => mxNewChatWith(uid)],
+    [ic.block, mxIgnored.has(uid) ? 'Unblock user' : 'Block user', () => mxToggleBlock(uid)],
+    [ic.flag, 'Report', () => mxReportUser(roomId, uid)]]);
+}
+
+// ======================================================= Stories
+// A story is a photo/video posted into the Matrix room "<name>-intersectstories". People you invited can see it for 24 hours,
+// receipts tell the owner who saw it, replies arrive as a normal chat message. Those rooms never show up in the chat list.
+const STORY_DAY = 864e5;
+const isStoryName = (n) => /-intersectstories$/i.test(String(n || '').trim());
+const storyPrefix = (r) => String((r && r.name) || '').trim().replace(/-intersectstories$/i, '').toLowerCase();
+const myLocal = () => ((mx.account() && mx.account().userId) || '').replace(/^@/, '').split(':')[0].toLowerCase();
+let mxStorySeen = {}, storiesEl = null, storyEnd = null, storyBusy = false;
+async function mxStoryCheck(id, jr) {
+  const r = mxRooms[id] || (mxRooms[id] = { id, name: null, peer: null });
+  let nm = null;   // the name comes with the sync itself: no extra request per room (that made the first load take minutes)
+  for (const ev of [...((jr && jr.state && jr.state.events) || []), ...((jr && jr.timeline && jr.timeline.events) || [])]) if (ev.type === 'm.room.name') nm = (ev.content || {}).name;
+  if (r.story === undefined) r.story = nm != null && isStoryName(nm);
+  else if (nm != null) r.story = isStoryName(nm);
+  if (jr && jr.timeline && jr.timeline.prev_batch && r.prevTok === undefined) r.prevTok = jr.timeline.prev_batch;
+  if (jr && jr.summary) { const sm = jr.summary; if (sm['m.joined_member_count'] != null) r.jc = sm['m.joined_member_count']; if (sm['m.heroes']) r.heroes = sm['m.heroes']; }
+  if (nm != null) { r.rname = nm; if (nm) r.name = nm; }
+  if (r.story && nm != null) r.name = nm;
+  if (r.story) r.group = false;
+  if (r.story === false && nm == null && !r.name && !mxNameAsked[id]) { // the sync did not carry the name: ask once, quietly
+    mxNameAsked[id] = 1;
+    mx.stateLow(id, 'm.room.name').then((j) => { if (j && isStoryName(j.name)) { r.story = true; r.name = j.name; r.group = false; renderSidebar(); if (storiesOpen()) paintStories(); } }).catch(() => {});
+  }
+}
+const mxNameAsked = {};
+async function storyReceipts(roomId, content, me) {
+  const seen = mxStorySeen[roomId] || (mxStorySeen[roomId] = {});
+  for (const [eid, types] of Object.entries(content || {})) for (const [u, v] of Object.entries((types && types['m.read']) || {})) if (u !== me) seen[u] = { eid, ts: (v && v.ts) || Date.now() };
+  await db.kvSet('mxstoryseen', mxStorySeen);
+}
+async function storyItems(roomId) {
+  const recs = (await db.msgsByConv(MX + roomId, 400)).filter((r) => r.type === 'media' && (r.kind === 'image' || r.kind === 'video') && !r.expired && r.status !== 'failed');
+  return recs.sort((a, b) => a.ts - b.ts);
+}
+const SEEN_KEY = 'intersect_storyseen';
+const storySeenMap = () => { try { return JSON.parse(localStorage.getItem(SEEN_KEY) || '{}'); } catch { return {}; } };
+function storyMarkSeen(id) { const m = storySeenMap(), now = Date.now(); m[id] = now; for (const k in m) if (now - m[k] > 2 * STORY_DAY) delete m[k]; try { localStorage.setItem(SEEN_KEY, JSON.stringify(m)); } catch {} }
+const storyAllSeen = (p) => { if (!p.items.length) return false; if (p.k === myLocal()) return true; const m = storySeenMap(); return p.items.every((r) => m[r.id]); };
+const storyLive = (items) => items.filter((r) => Date.now() - r.ts < STORY_DAY);
+// 24 hours later: the owner removes the post from the room, and every device drops its local copy
+async function storyClean() {
+  if (storyBusy) return; storyBusy = true;
+  try {
+    for (const r of Object.values(mxRooms)) {
+      if (!r.story) continue;
+      for (const rec of await storyItems(r.id)) {
+        if (Date.now() - rec.ts < STORY_DAY) continue;
+        if (rec.mine && rec.eid) await mx.redact(r.id, rec.eid).catch(() => {});
+        await db.msgDelete(rec.id); await db.blobDel(rec.id); urls.delete(rec.id); if (V.conv === MX + r.id) removeRow(rec.id);
+      }
+    }
+  } finally { storyBusy = false; }
+}
+setInterval(() => { if (mx.account()) storyClean(); }, 300000);
+// everyone who can have a story: people from your chat list plus anybody whose story room you are in
+async function storyPeople() {
+  const me = mx.account() && mx.account().userId, out = new Map();
+  const roomsBy = {}; for (const r of Object.values(mxRooms)) if (r.story) roomsBy[storyPrefix(r)] = r;
+  const put = async (uid, name, avatarUser) => {
+    const k = String(uid).replace(/^@/, '').split(':')[0].toLowerCase(); if (out.has(k)) return;
+    const room = roomsBy[k], items = room ? storyLive(await storyItems(room.id)) : [];
+    out.set(k, { uid, k, name, room, items });
+  };
+  if (me) await put(me, 'You');
+  for (const r of Object.values(mxRooms)) if (!r.story && !r.group && r.peer && /^@/.test(r.peer)) await put(r.peer, r.name || mxShort(r.peer));
+  for (const [k, room] of Object.entries(roomsBy)) {
+    if (out.has(k)) continue;
+    const items = storyLive(await storyItems(room.id)); if (!items.length && !mxInvites[room.id]) continue;
+    const owner = (items[0] && items[0].sender) || (mxInvites[room.id] && mxInvites[room.id].by) || '@' + k + ':' + (me ? me.split(':').slice(1).join(':') : '');
+    out.set(k, { uid: owner, k, name: mxShort(owner), room, items });
+  }
+  return [...out.values()].sort((a, b) => ((b.items.length > 0) || !!(b.room && mxInvites[b.room.id])) - ((a.items.length > 0) || !!(a.room && mxInvites[a.room.id])) || ((b.items.length ? b.items[b.items.length - 1].ts : 0) - (a.items.length ? a.items[a.items.length - 1].ts : 0)));
+}
+const storiesOpen = () => !!(storiesEl && storiesEl.classList.contains('in'));
+function ensureStories() {
+  if (!storiesEl) { storiesEl = h('div', { class: 'stories-panel glass' }); wireStoriesSwipe(storiesEl); }
+  if (appEl && storiesEl.parentNode !== appEl) appEl.append(storiesEl);   // a sibling of the chat list, so its glass blurs the list and the chat behind it
+  return storiesEl;
+}
+function openStories() {
+  if (!mx.account()) return toast('Stories need a Matrix login (Settings)');
+  ensureStories(); paintStories(); storiesBackfill();
+  storiesEl.style.transition = ''; storiesEl.style.transform = '';
+  requestAnimationFrame(() => requestAnimationFrame(() => storiesEl.classList.add('in')));
+}
+function closeStories() { if (!storiesEl) return false; storiesEl.style.transition = ''; storiesEl.style.transform = ''; storiesEl.classList.remove('in'); return true; }
+// load the latest posts of every story room we joined (a freshly joined room only has what the sync happened to include)
+const storyFilled = {};
+async function storiesBackfill(only, force) {
+  for (const r of Object.values(mxRooms)) {
+    if (!r.story || mxInvites[r.id] || (only && only !== r.id) || storyFilled[r.id] === 'run') continue;
+    if (storyFilled[r.id] && !(force && !storyFilled[r.id + 'f'])) continue;   // each room is read from the server once per session; after that the sync brings new posts
+    storyFilled[r.id] = 'run';
+    try { const evs = await mx.history(r.id, 40); for (const ev of evs.reverse()) { try { await mxIncoming(r.id, ev, true); } catch {} } } catch {}
+    storyFilled[r.id] = Date.now(); if (force) storyFilled[r.id + 'f'] = 1;
+  }
+  if (storiesOpen()) paintStories();
+}
+async function joinStoryRoom(room) {
+  const inv = mxInvites[room.id];
+  if (inv) {
+    if (!confirm(mxShort(inv.by) + ' wants to share their stories with you. Accept the invitation?')) return false;
+    try { await mx.join(room.id, [String(inv.by || '').split(':').slice(1).join(':')]); } catch (ex) { toast('Could not open the story: ' + (ex.message || 'unknown error'), 5000); return false; }
+    delete mxInvites[room.id]; await mxSave();
+  }
+  await storiesBackfill(room.id);
+  return true;
+}
+async function paintStories() {
+  if (!storiesEl) return;
+  const mine = Object.values(mxRooms).find((r) => r.story && storyPrefix(r) === myLocal());
+  const people = await storyPeople();
+  const row = (p) => {
+    const live = p.items.length > 0 || !!(p.room && mxInvites[p.room.id]);
+    const b = h('button', { type: 'button', class: 'st-person' + (live ? (storyAllSeen(p) ? ' seen' : ' live') : ''), onclick: async () => {
+      if (!live) return toast(p.k === myLocal() ? 'You have no story yet. Press New Story.' : p.name + ' has no story right now');
+      if (p.room && mxInvites[p.room.id]) { if (!(await joinStoryRoom(p.room))) return; p.items = storyLive(await storyItems(p.room.id)); if (!p.items.length) { paintStories(); return toast(p.name + ' has no story right now'); } }
+      if (p.room && !mxInvites[p.room.id] && !p.items.length) await storiesBackfill(p.room.id, true);   // nothing local yet: fetch once. New posts arrive through the sync
+      const list = (await storyPeople()).filter((x) => x.items.length);
+      if (!list.some((x) => x.k === p.k)) return toast(p.name + ' has no story right now');
+      openStoryViewer(list, list.find((x) => x.k === p.k) || list[0]);
+    } },
+      (() => { const a = mxUserAv(p.uid, 56); a.classList.add('st-av'); return a; })(), h('span', { class: 'st-name' }, p.k === myLocal() ? 'You' : p.name));
+    return b;
+  };
+  storiesEl.replaceChildren(
+    h('div', { class: 'side-head' }, h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', html: ic.back, onclick: closeStories }), h('h2', {}, 'Stories')),
+    h('div', { class: 'st-actions' },
+      h('button', { class: 'btn st-plus', type: 'button', 'aria-label': 'New Story', title: 'New Story', onclick: openNewStory }, '+'),
+      h('button', { class: 'btn ghost', type: 'button', onclick: async () => { const m = mxOwnStoryRoom() || (await findOwnStoryRoom()); if (!m) return toast('Press + first to create your story room'); closeStories(); openConv(MX + m.id); } }, 'My story room'),
+      h('button', { class: 'btn ghost', type: 'button', onclick: openStoryRooms }, 'Stories room')),
+    people.length ? h('div', { class: 'st-grid' }, people.map(row)) : h('div', { class: 'empty' }, 'Start a chat with somebody to see their stories here.'));
+}
+// all story rooms we are in, opened as a chat
+function openStoryRooms() {
+  const rooms = Object.values(mxRooms).filter((r) => r.story && !mxInvites[r.id]);
+  const sh = openSheet('Story rooms', rooms.length ? h('div', { class: 'st-pick' }, rooms.map((r) => h('div', { class: 'row-flex', style: { gap: '6px', marginBottom: '6px' } }, h('button', { type: 'button', class: 'btn ghost', style: { flex: 1, textAlign: 'left' }, onclick: () => { sh.close(); closeStories(); openConv(MX + r.id); } }, r.name || 'Story room'), h('button', { type: 'button', class: 'btn danger', onclick: () => { sh.close(); mxDeleteChat(MX + r.id).then(paintStories); } }, 'Leave')))) : h('p', { class: 'muted' }, 'You have not joined any story room yet.'));
+}
+const mxOwnStoryRoom = () => Object.values(mxRooms).find((r) => r.story && !mxInvites[r.id] && storyPrefix(r) === myLocal());
+// the stories room is created once and then always reused (its id is also kept in the Matrix account, so a new install finds it)
+async function findOwnStoryRoom() {
+  const local = mxOwnStoryRoom(); if (local) return local;
+  let d = null; try { d = await mx.getData('org.intersect.stories'); } catch {}
+  const id = d && d.room_id; if (!id) return null;
+  try {
+    await mx.join(id).catch(() => {});
+    const nm = (await mx.state(id, 'm.room.name')).name;
+    if (!isStoryName(nm)) return null;
+    mxRooms[id] = { id, name: nm, peer: null, story: true }; await mxSave(); return mxRooms[id];
+  } catch { return null; }
+}
+async function openNewStory() {
+  if (!mx.account()) return;
+  if (!mxOwnStoryRoom()) toast('Opening…', 1500);
+  const mine = await findOwnStoryRoom();
+  if (mine) return pickStoryFiles(mine.id);
+  // first story: choose who may see it (people from your chat list)
+  const peers = Object.values(mxRooms).filter((r) => !r.story && !r.group && r.peer && /^@/.test(r.peer)).map((r) => ({ id: r.peer, name: r.name || mxShort(r.peer) }));
+  const chosen = new Set(); let term = '', found = [], seq = 0, tm = null;
+  const list = h('div', { class: 'st-pick' });
+  const paint = () => {
+    const t = term.toLowerCase(), have = new Set(peers.map((p) => p.id));
+    const rows = [...peers.filter((p) => !t || p.name.toLowerCase().includes(t) || p.id.toLowerCase().includes(t)), ...found.filter((u) => !have.has(u.id))];
+    list.replaceChildren(...(rows.length ? rows.map((p) => { const cb = h('input', { type: 'checkbox', onchange: () => { cb.checked ? chosen.add(p.id) : chosen.delete(p.id); } }); cb.checked = chosen.has(p.id); return h('label', { class: 'st-pickrow' }, cb, mxUserAv(p.id, 34), h('span', {}, p.name, h('small', { class: 'muted', style: { display: 'block' } }, p.id))); }) : [h('div', { class: 'empty' }, term ? 'Nobody found' : 'No people in your chat list yet. Search by name or @user:server.')]));
+  };
+  const find = h('input', { class: 'input', type: 'search', placeholder: 'Search people', autocomplete: 'off', oninput: (e) => {
+    term = e.target.value.trim(); paint(); clearTimeout(tm);
+    if (term.length < 2) { found = []; return; }
+    tm = setTimeout(async () => { const my = ++seq; let r = []; try { r = await mx.searchUsers(term); } catch {} if (my !== seq) return; found = r.map((u) => { if (u.avatar_url) mxNoteAv(u.user_id, u.avatar_url); if (u.display_name) mxNames[u.user_id] = u.display_name; return { id: u.user_id, name: u.display_name || u.user_id }; }); if (/^@[^:\s]+:[^\s]+$/.test(term) && !found.some((u) => u.id === term)) found.unshift({ id: term, name: term }); paint(); }, 350);
+  } });
+  paint();
+  const sh = openSheet('Who can see your stories?', h('div', {}, h('p', { class: 'muted' }, 'A private room named “' + myLocal() + '-intersectstories” is created. It is hidden from your chat list.'), find, list,
+    h('button', { class: 'btn', type: 'button', style: { width: '100%', marginTop: '12px' }, onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const id = await mx.createStories(myLocal() + '-intersectstories', [...chosen]);
+        mxRooms[id] = { id, name: myLocal() + '-intersectstories', peer: null, story: true }; await mxSave(); mx.putData('org.intersect.stories', { room_id: id }).catch(() => {});
+        sh.close(); toast('Stories room created'); paintStories(); pickStoryFiles(id);
+      } catch (ex) { e.currentTarget.disabled = false; toast('Could not create it' + (ex && ex.message ? ': ' + ex.message : '')); }
+    } }, 'Create and continue')));
+}
+function pickStoryFiles(roomId) {
+  const input = h('input', { type: 'file', multiple: true, accept: 'image/*,video/*', style: { display: 'none' } });
+  input.addEventListener('change', async () => {
+    const files = [...input.files]; input.remove();
+    for (let fi = 0; fi < files.length; fi++) {
+      let f = files[fi];
+      if (f.type.startsWith('image/')) { // edit first: crop, rotate, text, drawing
+        const out = await editImage(f, { label: 'Post', step: files.length > 1 ? `${fi + 1} / ${files.length}` : '' });
+        if (!out) continue;
+        f = out instanceof File ? out : new File([out], (f.name || 'story').replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+      }
+      try { const { kind, blob, meta } = await prepareMedia(f); await sendMedia(kind, blob, { ...meta, conv: MX + roomId }); } catch (ex) { toast(ex && /big/.test(ex.message) ? 'That file is too big' : 'Could not add ' + (f.name || 'file')); }
+    }
+    if (files.length) { toast('Story posted'); paintStories(); }
+  });
+  document.body.append(input); input.click();
+}
+function seenBy(entry, idx, items) {
+  const seen = mxStorySeen[entry.room.id] || {}, order = items.map((r) => r.eid), out = [];
+  for (const [u, v] of Object.entries(seen)) { const i = order.indexOf(v.eid); if (i >= idx) out.push(u); }
+  return out;
+}
+async function openStoryViewer(entries, start) {
+  if (storyEnd) storyEnd();
+  let ei = Math.max(0, entries.indexOf(start)), ii = 0, timer = null, paused = false, t0 = 0, left = 5000, vid = null;
+  const me = mx.account().userId;
+  const bars = h('div', { class: 'sv-bars' }), stage = h('div', { class: 'sv-stage' }), head = h('div', { class: 'sv-head' });
+  const reply = h('input', { class: 'input sv-reply', placeholder: 'Reply…', autocomplete: 'off', maxlength: 500 });
+  const seenBtn = h('button', { type: 'button', class: 'sv-seen', onclick: () => showSeen() });
+  const foot = h('div', { class: 'sv-foot' });
+  const root = h('div', { class: 'story-view' }, bars, head, stage, foot);
+  const end = () => { clearTimeout(timer); if (vid) try { vid.pause(); } catch {} root.remove(); if (storyEnd === end) storyEnd = null; };
+  storyEnd = end;
+  const entry = () => entries[ei], items = () => entry().items;
+  const isMine = () => entry().k === myLocal();
+  async function show() {
+    clearTimeout(timer); vid = null;
+    const e = entry(), its = items(), rec = its[ii];
+    if (!rec) return next();
+    bars.replaceChildren(...its.map((_, i) => h('i', {}, h('b', { style: { width: i < ii ? '100%' : '0%' } }))));
+    head.replaceChildren(mxUserAv(e.uid, 34), h('div', { class: 'sv-who' }, h('b', {}, isMine() ? 'You' : e.name), h('span', {}, fmtAgo(rec.ts))), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', html: ic.close, onclick: end }));
+    const u = await urlFor(rec.id);
+    if (entry() !== e || items()[ii] !== rec) return;
+    stage.replaceChildren(u ? (rec.kind === 'video' ? (vid = h('video', { src: u, playsinline: '', autoplay: '', class: 'sv-media' })) : h('img', { src: u, alt: '', class: 'sv-media' })) : h('div', { class: 'empty' }, 'Not available'));
+    foot.replaceChildren(isMine() ? seenBtn : h('form', { class: 'sv-form', onsubmit: (ev) => { ev.preventDefault(); sendReply(); } }, reply, h('button', { class: 'btn', type: 'submit' }, 'Send')));
+    if (isMine()) { const n = seenBy(e, ii, its).length; seenBtn.textContent = '👁 ' + n + (n === 1 ? ' view' : ' views') + ' · swipe up'; }
+    else { storyMarkSeen(rec.id); if (rec.eid) mx.receipt(e.room.id, rec.eid, false).catch(() => {}); }
+    left = rec.kind === 'video' ? 0 : 5000;
+    if (vid) { vid.onended = next; vid.onloadedmetadata = () => {}; }
+    start1();
+  }
+  function start1() {
+    const fill = bars.children[ii] && bars.children[ii].firstChild;
+    clearTimeout(timer);
+    if (vid) { const tick = () => { if (!storyEnd || storyEnd !== end) return; if (fill && vid.duration) fill.style.width = (vid.currentTime / vid.duration) * 100 + '%'; if (!vid.ended) requestAnimationFrame(tick); }; tick(); return; }
+    t0 = Date.now(); if (fill) { fill.style.transition = 'none'; fill.style.width = (100 - (left / 5000) * 100) + '%'; void fill.offsetWidth; fill.style.transition = `width ${left}ms linear`; fill.style.width = '100%'; }
+    timer = setTimeout(next, left);
+  }
+  function pause() { if (paused) return; paused = true; if (vid) vid.pause(); else { clearTimeout(timer); left = Math.max(0, left - (Date.now() - t0)); const f = bars.children[ii] && bars.children[ii].firstChild; if (f) { f.style.transition = 'none'; f.style.width = getComputedStyle(f).width; } } }
+  function resume() { if (!paused) return; paused = false; if (vid) vid.play().catch(() => {}); else start1(); }
+  function next() { if (ii + 1 < items().length) { ii++; return show(); } if (ei + 1 < entries.length) { ei++; ii = 0; return show(); } end(); }
+  function prev() { if (ii > 0) { ii--; return show(); } if (ei > 0) { ei--; ii = Math.max(0, entries[ei].items.length - 1); return show(); } show(); }
+  async function sendReply() {
+    const text = reply.value.trim(); if (!text) return;
+    const e = entry(); reply.value = '';
+    try {
+      let room = Object.values(mxRooms).find((r) => !r.story && !r.group && r.peer === e.uid);
+      const conv = room ? MX + room.id : await mxCreate(e.uid, '');
+      const srec = items()[ii];
+      await addOutgoing({ id: newId(), conv, mine: true, ts: Date.now(), type: 'text', text, status: 'sending', liked_by: {}, ...(srec ? { reply: { id: srec.id, mineQuoted: false, snip: '📷 Story' } } : {}) });
+      toast('Reply sent');
+    } catch (ex) { toast('Could not send the reply'); reply.value = text; }
+  }
+  function showSeen() {
+    if (!isMine()) return;
+    pause();
+    const e = entry(), who = seenBy(e, ii, items());
+    const sh = openSheet('Seen by ' + who.length, who.length ? h('div', { class: 'st-pick' }, who.map((u) => h('div', { class: 'st-pickrow' }, mxUserAv(u, 34), h('span', {}, mxShort(u))))) : h('p', { class: 'muted' }, 'Nobody has seen this yet.'));
+    const obs = new MutationObserver(() => { if (!document.querySelector('.sheet-wrap')) { obs.disconnect(); resume(); } }); obs.observe(document.body, { childList: true });
+  }
+  // gestures: tap left/right, hold to pause, swipe up (seen by / reply), swipe down (close)
+  let sx = 0, sy = 0, st = 0, moved = false, holdT = null;
+  stage.addEventListener('pointerdown', (ev) => { sx = ev.clientX; sy = ev.clientY; st = Date.now(); moved = false; holdT = setTimeout(pause, 220); });
+  stage.addEventListener('pointermove', (ev) => { if (Math.hypot(ev.clientX - sx, ev.clientY - sy) > 12) moved = true; });
+  stage.addEventListener('pointerup', (ev) => {
+    clearTimeout(holdT); const dx = ev.clientX - sx, dy = ev.clientY - sy;
+    if (Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx)) { resume(); if (dy < 0) { if (isMine()) showSeen(); else reply.focus(); } else end(); return; }
+    if (paused && Date.now() - st > 220) { resume(); return; }
+    resume();
+    if (moved) return;
+    const r = stage.getBoundingClientRect(); (ev.clientX - r.left < r.width * 0.35) ? prev() : next();
+  });
+  stage.addEventListener('pointercancel', () => { clearTimeout(holdT); resume(); });
+  reply.addEventListener('focus', pause); reply.addEventListener('blur', resume);
+  document.body.append(root);
+  show();
+}
+const fmtAgo = (ts) => { const m = Math.max(0, Math.round((Date.now() - ts) / 60000)); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.round(m / 60) + ' h ago'; };
+// swipe right in the chat list opens the stories sidebar (touch devices; on a computer there is the Stories button under the list)
+function wireStoriesSwipe(side) {
+  // like the shared-media panel: the sidebar follows the finger while opening and closing
+  let x0 = 0, y0 = 0, t0 = 0, ok = false, mode = null, w = 0, last = 0, lastT = 0, vel = 0, pn = null;
+  side.addEventListener('touchstart', (e) => {
+    const t = e.touches[0]; x0 = last = t.clientX; y0 = t.clientY; t0 = lastT = Date.now(); mode = null; vel = 0;
+    ok = e.touches.length === 1 && !e.target.closest('input, textarea, .pop, .sheet-wrap') && (!appEl.classList.contains('in-chat') || e.currentTarget !== sideEl);
+  }, { passive: true });
+  side.addEventListener('touchmove', (e) => {
+    if (!ok) return;
+    const t = e.touches[0], dx = t.clientX - x0, dy = t.clientY - y0, now = Date.now();
+    if (!mode) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) { ok = false; return; }
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+      if (dx > 0 && !storiesOpen() && mx.account()) { pn = ensureStories(); paintStories(); storiesBackfill(); mode = 'open'; }
+      else if (dx < 0 && storiesOpen()) { pn = storiesEl; mode = 'close'; }
+      else { ok = false; return; }
+      w = pn.offsetWidth || side.offsetWidth; pn.style.transition = 'none';
+    }
+    if (e.cancelable) e.preventDefault();
+    const tx = mode === 'open' ? Math.max(0, Math.min(w, dx)) - w : Math.min(0, Math.max(-w, dx));
+    pn.style.transform = `translateX(${tx}px)`;
+    if (now > lastT) { vel = 0.4 * vel + 0.6 * ((t.clientX - last) / (now - lastT)); last = t.clientX; lastT = now; }
+  }, { passive: false });
+  const end = (e) => {
+    if (!ok || !mode) { ok = false; return; }
+    ok = false;
+    const t = (e.changedTouches && e.changedTouches[0]) || { clientX: last }, dx = t.clientX - x0;
+    const open = mode === 'open' ? (dx > w * 0.3 || vel > 0.5) && vel > -0.5 : !(-dx > w * 0.3 || vel < -0.5);
+    pn.style.transition = ''; pn.style.transform = '';
+    pn.classList.toggle('in', open); mode = null;
+  };
+  side.addEventListener('touchend', end, { passive: true });
+  side.addEventListener('touchcancel', end, { passive: true });
+}
+
 async function mxToggleBlock(uid) {
   const blocked = mxIgnored.has(uid);
   if (!confirm(blocked ? `Unblock ${uid}?` : `Block ${uid}? You will stop receiving their messages and invitations (Matrix ignore list).`)) return;
@@ -2402,7 +2912,7 @@ const mxKey = (roomId) => db.keyGet(MX + roomId);
 
 async function mxStart() {
   if (!mxEnabled()) return;
-  mxRooms = (await db.kvGet('mxrooms')) || {}; mxInvites = (await db.kvGet('mxinvites')) || {};
+  mxRooms = (await db.kvGet('mxrooms')) || {}; mxInvites = (await db.kvGet('mxinvites')) || {}; mxStorySeen = (await db.kvGet('mxstoryseen')) || {};
   if (!(await mx.init())) return;
   mxMutes = (await db.kvGet('mxmutes')) || {};
   mxAvInit();
@@ -2414,9 +2924,21 @@ async function mxName(userId) {
   return (p && p.displayname) || userId;
 }
 async function mxResolve(roomId) {
+  if (!mx.account()) return;
   const r = mxRooms[roomId] || (mxRooms[roomId] = { id: roomId, name: null, peer: null });
+  if (r.rname === undefined) { try { r.rname = ((await mx.stateLow(roomId, 'm.room.name')) || {}).name || ''; } catch { r.rname = ''; } }   // an explicit room name wins over the other person's name
+  if (isStoryName(r.rname)) { r.story = true; r.name = r.rname; r.group = false; return; }
+  if (r.jc > 2) { // more than two people: it is a group, no need to download the member list (rooms can have thousands of people)
+    r.group = true;
+    if (!r.name) r.name = (r.heroes || []).slice(0, 3).map((u) => mxNames[u] || u.split(':')[0].replace(/^@/, '')).join(', ');
+    mx.roomAvatar(roomId).then((u) => mxSetRoomAv(r, u));
+    if (r.rname) r.name = r.rname;
+    if (!r.name) r.name = 'Matrix chat';
+    return;
+  }
   try {
     const me = mx.account().userId, j = await mx.members(roomId);
+    for (const [u, v] of Object.entries(j)) { if (v && v.display_name) mxNames[u] = v.display_name; if (v && v.avatar_url && Object.keys(j).length <= 12) mxNoteAv(u, v.avatar_url); }
     const others = Object.keys(j).filter((u) => u !== me);
     r.group = others.length > 1;
     if (others.length === 1) mxSetRoomAv(r, j[others[0]] && j[others[0]].avatar_url);
@@ -2424,6 +2946,7 @@ async function mxResolve(roomId) {
     else if (others.length > 1 && !r.name) r.name = others.map((u) => (j[u] && j[u].display_name) || u.split(':')[0].replace(/^@/, '')).slice(0, 3).join(', ');
   } catch {}
   if (r.group) mx.roomAvatar(roomId).then((u) => mxSetRoomAv(r, u));
+  if (r.rname) r.name = r.rname;
   if (!r.name) r.name = r.peer || 'Matrix chat';
 }
 // Matrix avatars: mxc -> data URL (media needs auth on matrix.org, so <img src> can't point at it directly)
@@ -2445,29 +2968,38 @@ const mxAvOf = (r) => { const d = r && r.avMxc && mxAvCache[r.avMxc]; return d &
 async function mxAvInit() {
   if (mxAvLoaded) return; mxAvLoaded = true;
   Object.assign(mxAvCache, (await db.kvGet('mxav')) || {});
-  const all = () => Object.values(mxRooms).forEach((r) => { if (r.group || r.peer) mxResolve(r.id).catch(() => {}); });
+  let busy = false;
+  const all = async () => { if (busy || !mx.account()) return; busy = true; try { for (const r of Object.values(mxRooms)) { if (!r.story && (r.group || r.peer || !r.name || r.name === 'Matrix chat')) await mxResolve(r.id).catch(() => {}); } } finally { busy = false; } };
   all(); setInterval(all, 300000);
 }
 async function mxOnSync(r, initial) {
   const rooms = r.rooms || {}, me = mx.account().userId;
   for (const [id, inv] of Object.entries(rooms.invite || {})) {
+    if (((inv.invite_state && inv.invite_state.events) || []).some((e) => e.type === 'm.room.name' && isStoryName((e.content || {}).name))) { // someone shared their stories with you: join quietly
+      const nm = ((inv.invite_state.events.find((e) => e.type === 'm.room.name') || {}).content || {}).name;
+      const mem = inv.invite_state.events.find((e) => e.type === 'm.room.member' && e.state_key === me);
+      mxRooms[id] = mxRooms[id] || { id, name: nm, peer: null, story: true };
+      mxInvites[id] = { by: (mem && mem.sender) || 'someone', story: true, name: nm }; continue;
+    }
     const ev = ((inv.invite_state && inv.invite_state.events) || []).find((e) => e.type === 'm.room.member' && e.state_key === me);
     mxInvites[id] = { by: (ev && ev.sender) || 'someone' };
   }
   for (const id of Object.keys(rooms.leave || {})) { delete mxRooms[id]; delete mxInvites[id]; if (S.conv === MX + id) closeChat(); }
   for (const [id, jr] of Object.entries(rooms.join || {})) {
     delete mxInvites[id];
-    if (!mxRooms[id] || !mxRooms[id].name) await mxResolve(id);
+    await mxStoryCheck(id, jr);
+    if (mxRooms[id].story) { mxRooms[id].group = false; }
+    else if (!mxRooms[id] || !mxRooms[id].name) { if (initial) mxResolve(id).then(() => renderSidebar()).catch(() => {}); else await mxResolve(id); }
     for (const ev of (jr.timeline && jr.timeline.events) || []) { try { await mxIncoming(id, ev, initial); } catch {} }
     for (const ev of (jr.ephemeral && jr.ephemeral.events) || []) {
       try {
-        if (ev.type === 'm.typing') { const ids = ((ev.content || {}).user_ids || []).filter((u) => u !== me), was = (mxTyping[id] || []).length > 0; mxTyping[id] = ids; if (was !== ids.length > 0 && S.conv === MX + id) renderHead(S.conv); }
-        else if (ev.type === 'm.receipt') await mxReceiptsIn(id, ev.content, me);
+        if (ev.type === 'm.typing') { const ids = ((ev.content || {}).user_ids || []).filter((u) => u !== me), was = (mxTyping[id] || []).length > 0; mxTyping[id] = ids; for (const u of ids) if (!mxNames[u]) mxName(u).then((n) => { if (n !== u) { mxNames[u] = n; if (S.conv === MX + id) renderHead(S.conv); renderSidebar(); } }).catch(() => {}); if (S.conv === MX + id) renderHead(S.conv); renderSidebar(); }
+        else if (ev.type === 'm.receipt') { if (mxRooms[id].story) await storyReceipts(id, ev.content, me); else await mxReceiptsIn(id, ev.content, me); }
       } catch {}
     }
   }
   if (S.conv && isMx(S.conv)) mxSendReceipt(S.conv);
-  await mxSave(); renderSidebar();
+  await mxSave(); renderSidebar(); storyClean(); if (storiesOpen()) paintStories();
 }
 const mxDescribe = (p) => (p.t === 'gif' ? '[GIF]' : p.t === 'loc' ? '📍 Location' : p.t === 'media' ? `[${p.kind || 'file'}] ${p.name || ''}`.trim() : '');
 async function mxIncoming(roomId, ev, initial) {
@@ -2479,6 +3011,11 @@ async function mxIncoming(roomId, ev, initial) {
     return;
   }
   const POLL_START = ['org.matrix.msc3381.poll.start', 'm.poll.start'], POLL_RESP = ['org.matrix.msc3381.poll.response', 'm.poll.response'];
+  if (ev.type === 'm.room.redaction') {
+    const tgt = ev.redacts || c.redacts;
+    if (tgt) { const hit = (await db.msgGet('e' + String(tgt).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 46))) || (initial ? null : (await db.msgsByConv(conv, 300)).find((x) => x.eid === tgt)); if (hit && !hit.redacted) await mxTombstone(hit); }
+    return;
+  }
   if (ev.type !== 'm.room.message' && ev.type !== 'org.intersect.ctrl' && !POLL_START.includes(ev.type) && !POLL_RESP.includes(ev.type)) return;
   const mine = ev.sender === me;
   if (POLL_RESP.includes(ev.type)) {
@@ -2540,6 +3077,7 @@ async function mxIncoming(roomId, ev, initial) {
   if (await tombHas(conv + ':' + id)) return;
   const rec = { eid: ev.event_id, id, conv, mine, ts: Number(p && p.ts) || ev.origin_server_ts || Date.now(), liked_by: {}, ...(mine ? { status: 'sent', progress: 1, uploaded: true } : {}) };
   const room = mxRooms[roomId];
+  if (!mine) rec.sender = ev.sender; else rec.sender = ev.sender;
   if (!mine && room && room.group) rec.nick = String(ev.sender).split(':')[0].replace(/^@/, '').slice(0, 24);
   if (!room.peer && !mine && !room.group) { room.peer = ev.sender; }
   { const rp = cleanReply((p && p.reply) || c['org.intersect.reply'], mine); if (rp) rec.reply = rp; }
@@ -2562,7 +3100,7 @@ async function mxIncoming(roomId, ev, initial) {
   await db.msgPut(rec);
   const open = V.conv === conv, seen = open && document.visibilityState === 'visible';
   if (open) { const near = V.msgsEl.scrollHeight - V.msgsEl.scrollTop - V.msgsEl.clientHeight < 160; if (near || !seen) V.pinned = true; addRow(rec, { animate: seen && !initial ? 'in' : null }); V.stick(); }
-  if (!seen && !mine && !initial) {
+  if (!seen && !mine && !initial && !(mxRooms[roomId] || {}).story) {
     S.unread[conv] = (S.unread[conv] || 0) + 1; db.kvSet('unread', S.unread); updateBadge(); if (!isMuted(conv)) playPing();
     if (native) notifyNative(conv, 'mx' + roomId, rec); else if (!isMuted(conv) && document.hidden && 'Notification' in window && Notification.permission === 'granted') navigator.serviceWorker.ready.then((reg) => reg.showNotification('Intersect Messenger', { body: 'New message', tag: 'mx' + roomId })).catch(() => {});
   }
@@ -2669,7 +3207,7 @@ function openMatrixLogin(then, { standalone = false, prefill = null } = {}) {
   } }, 'Login SSO');
   const sh = openSheet('Login to Matrix', h('form', { onsubmit: async (e) => {
     e.preventDefault(); if (Date.now() < loginUntil) return; err.textContent = ''; btn.disabled = true; btn.textContent = 'Logging in…';
-    try { await mx.login(un.value, pw.value, hs.value); sh.close(); if (standalone) return startMatrixOnly(); await mxStart(); toast('Matrix connected'); renderSidebar(); then && then(); }
+    try { await mx.login(un.value, pw.value, hs.value); { const a = mx.account(); if (a) rememberPw('matrix', a.userId, a.hs, pw.value); } sh.close(); if (standalone) return startMatrixOnly(); await mxStart(); toast('Matrix connected'); renderSidebar(); then && then(); }
     catch (ex) { err.textContent = ex.status === 403 ? 'Wrong Matrix ID or password.' : ex.status === 0 ? 'Could not reach the homeserver' + (ex.hs ? ' (' + ex.hs + ')' : '') + '.' : (ex.message || 'Login failed') + (ex.hs ? ' (' + ex.hs + ')' : ''); if (ex.status === 403 || ex.status === 429) loginFails++; if (loginFails >= 2 || ex.status === 429) { loginFails = 0; loginUntil = Date.now() + 10000; lockBtn(btn, 'Login', 10); } else { btn.disabled = false; btn.textContent = 'Login'; } }
   } },
     h('p', { class: 'muted' }, 'Your messages with other people go straight to your Matrix homeserver, not through this app’s server. Your Matrix password is sent only to your homeserver and is not stored here.'),
@@ -2709,6 +3247,75 @@ function openInvite(id) {
       } }, 'Accept'),
       h('button', { class: 'btn ghost', style: { flex: 1 }, onclick: async () => { try { await mx.leave(id); } catch {} delete mxInvites[id]; await mxSave(); sh.close(); renderSidebar(); } }, 'Decline'))), { center: true });
 }
+// ---- directory search from the chat list: public Matrix rooms / Matrix users
+function openDirSearch(kind) {
+  if (!mx.account()) return openMatrixLogin(() => openDirSearch(kind));
+  const input = h('input', { class: 'input', placeholder: kind === 'rooms' ? 'Room name or topic' : 'Name or @user:server', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', value: sideQ });
+  const out = h('div', { class: 'dir-list' }), note = h('div', { class: 'muted' });
+  let timer = 0, seq = 0;
+  const initial = (t) => h('div', { class: 'cd-av' }, String(t || '?').replace(/^[@#!]/, '').charAt(0).toUpperCase());
+  const run = async () => {
+    const term = input.value.trim(), my = ++seq; out.replaceChildren();
+    if (!term) { note.textContent = kind === 'rooms' ? 'Type to search the public room directory of your homeserver.' : 'Type a name to search for people.'; return; }
+    note.textContent = 'Searching…';
+    try {
+      const res = kind === 'rooms' ? await mx.searchRooms(term) : await mx.searchUsers(term);
+      if (my !== seq) return;
+      note.textContent = res.length ? '' : (kind === 'users' && /^@[^:\s]+:[^\s]+$/.test(term) ? '' : 'Nothing found.');
+      if (kind === 'users' && /^@[^:\s]+:[^\s]+$/.test(term) && !res.some((u) => u.user_id === term)) res.unshift({ user_id: term, display_name: '' });
+      for (const r of res) {
+        const title = kind === 'rooms' ? (r.name || r.canonical_alias || r.room_id) : (r.display_name || r.user_id.replace(/^@/, '').split(':')[0]);
+        const sub = kind === 'rooms' ? [r.canonical_alias, r.num_joined_members != null ? r.num_joined_members + ' people' : '', r.topic].filter(Boolean).join(' · ') : r.user_id;
+        out.append(h('button', { type: 'button', class: 'dir-item', onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            if (kind === 'users') { const conv = await mxCreate(r.user_id, ''); sh.close(); closeSideSearch(); openConv(conv); return; }
+            const via = String(r.room_id).split(':').slice(1).join(':');
+            const j = await mx.join(r.canonical_alias || r.room_id, via ? [via] : []);
+            const id = j.room_id || r.room_id;
+            mxRooms[id] = { ...(mxRooms[id] || { id, name: null, peer: null }), alias: r.canonical_alias };
+            await mxResolve(id); mxRooms[id].group = true; if (r.name) mxRooms[id].name = r.name; await mxSave(); sh.close(); closeSideSearch(); renderSidebar(); openConv(MX + id);
+          } catch (ex) { toast(ex.status === 403 ? 'You are not allowed to join that room.' : ex.status === 404 ? (kind === 'users' ? 'That user does not exist.' : 'Room not found.') : 'Could not open: ' + (ex.message || ex.errcode || 'error'), 4000); e.currentTarget.disabled = false; }
+        } }, initial(title), h('div', { class: 'cd-mi' }, h('div', { class: 'cd-mn' }, title), h('div', { class: 'cd-mid' }, sub))));
+      }
+    } catch (ex) { if (my === seq) note.textContent = 'Search failed: ' + (ex.status === 403 ? 'your server does not allow it.' : (ex.message || 'error')); }
+  };
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 350); });
+  const sh = openSheet(kind === 'rooms' ? 'Search rooms' : 'Search users', h('div', {}, input, note, out), { center: true });
+  input.focus(); run();
+}
+// ---- pull down on the chat list to refresh
+let ptrWired = null;
+function wirePullRefresh() {
+  if (ptrWired === sideEl) return; ptrWired = sideEl;
+  const ind = h('div', { class: 'ptr' }, h('span', { class: 'ptr-spin' })); document.body.append(ind);
+  let y0 = 0, x0 = 0, pull = 0, arm = false, busy = false;
+  const set = (p, spin) => { ind.style.transform = `translate(-50%, ${Math.round(p - 70)}px)`; ind.style.opacity = String(Math.min(1, p / 30)); ind.classList.toggle('spin', !!spin); };
+  sideEl.addEventListener('touchstart', (e) => {
+    const list = e.target.closest && e.target.closest('.list'); arm = !busy && !!list && list.scrollTop <= 0 && e.touches.length === 1;
+    y0 = e.touches[0].clientY; x0 = e.touches[0].clientX; pull = 0;
+  }, { passive: true });
+  sideEl.addEventListener('touchmove', (e) => {
+    if (!arm) return;
+    const dy = e.touches[0].clientY - y0, dx = e.touches[0].clientX - x0;
+    if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) { if (!pull) arm = dy > 0 || arm; return; }
+    pull = Math.min(90, dy * 0.5); set(pull, false);
+  }, { passive: true });
+  const end = async () => {
+    if (!arm) return; arm = false;
+    if (pull < 38 || busy) { set(0); ind.style.opacity = '0'; pull = 0; return; }
+    busy = true; set(60, true); pull = 0;
+    try {
+      await Promise.allSettled([
+        S.me && !S.me.matrixOnly && getCreds() ? Promise.all([pullInbox(), refreshProfiles()]) : null,
+        mx.account() ? (mx.poke(), mxLoadInvitesSoon()) : null,
+        new Promise((r) => setTimeout(r, 700))]);
+    } finally { busy = false; ind.style.opacity = '0'; ind.classList.remove('spin'); set(0); ind.style.opacity = '0'; renderSidebar(); }
+  };
+  sideEl.addEventListener('touchend', end, { passive: true });
+  sideEl.addEventListener('touchcancel', end, { passive: true });
+}
+const mxLoadInvitesSoon = () => new Promise((r) => setTimeout(r, 400));
 function openMxInvitePeople(roomId) {
   const who = h('input', { class: 'input', placeholder: '@name:server, @other:server', autocapitalize: 'none', spellcheck: 'false' }), err = h('div', { class: 'err' });
   const sh = openSheet('Invite people', h('form', { onsubmit: async (e) => {
@@ -2718,6 +3325,140 @@ function openMxInvitePeople(roomId) {
     try { for (const u of list) await mx.invite(roomId, u); mxResolve(roomId).then(() => { mxRooms[roomId].group = true; mxSave(); renderSidebar(); }); sh.close(); toast('Invited'); }
     catch (ex) { err.textContent = ex.status === 403 ? 'You are not allowed to invite here.' : (ex.message || 'Could not invite'); }
   } }, who, err, h('button', { class: 'btn', type: 'submit', style: { width: '100%' } }, 'Send invitations')), { center: true });
+}
+// ---- Chat details (Matrix): name, description, who can join, history, members and moderation
+const PL_ADMIN = 100, PL_MOD = 50;
+function openChatDetails(roomId) {
+  if (!V.conv || mediaPanel || !mx.account()) return;
+  const me = mx.account().userId;
+  const body = h('div', { class: 'mp-body cd-body' });
+  let loadMore = null;   // set once the people list exists: 30 more people each time you scroll near the end
+  body.addEventListener('scroll', () => { if (loadMore && body.scrollTop + body.clientHeight > body.scrollHeight - 240) loadMore(); }, { passive: true });
+  const panel = mediaPanel = h('aside', { class: 'mpanel glass' },
+    h('div', { class: 'mp-head' }, h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', html: ic.close, onclick: closeMediaPanel }), h('h3', {}, 'Chat details')), body);
+  appEl.querySelector('.chat').append(panel);
+  requestAnimationFrame(() => panel.classList.add('in'));
+  const gone = () => mediaPanel !== panel;
+  const fail = (ex) => toast(ex && ex.status === 403 ? 'You do not have permission for that here.' : 'Could not do that: ' + ((ex && (ex.message || ex.errcode)) || 'error'), 4000);
+  let creators = new Set();
+  const lvl = (pl, u) => (creators.has(u) ? 1e9 : pl.users && pl.users[u] != null ? pl.users[u] : (pl.users_default || 0));
+  const need = (pl, type) => (pl.events && pl.events[type] != null ? pl.events[type] : (pl.state_default != null ? pl.state_default : 50));
+  const roleOf = (l) => (l >= 1e9 ? 'Creator' : l >= PL_ADMIN ? 'Admin' : l >= PL_MOD ? 'Moderator' : '');
+  async function load() {
+    body.replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
+    let pl = {}, name = {}, topic = {}, jr = {}, hv = {}, cr = {}, mem = null;
+    mx.hold(true); const rel = setTimeout(() => mx.hold(false), 8000);
+    try { [pl, name, topic, jr, hv, cr] = await Promise.all([mx.state(roomId, 'm.room.power_levels'), mx.state(roomId, 'm.room.name'), mx.state(roomId, 'm.room.topic'), mx.state(roomId, 'm.room.join_rules'), mx.state(roomId, 'm.room.history_visibility'), mx.createEvent(roomId).catch(() => ({}))]); }
+    catch (ex) { if (!gone()) body.replaceChildren(h('div', { class: 'empty' }, 'Could not load the details.'), h('button', { class: 'btn ghost', onclick: load }, 'Try again')); return; }
+    clearTimeout(rel); mx.hold(false);
+    if (gone()) return;
+    creators = new Set(); { const rv = String(cr.room_version || '1'), v12 = /^\d+$/.test(rv) ? Number(rv) >= 12 : /hydra|12/.test(rv); if (v12 && cr.sender) { creators.add(cr.sender); (cr.additional_creators || []).forEach((u) => creators.add(u)); } else if (cr.creator) creators.add(cr.creator); }
+    const mine = lvl(pl, me), can = (t) => mine >= need(pl, t);
+    const rule = jr.join_rule || 'invite', hist = hv.history_visibility || 'shared';
+    const sec = (t) => h('div', { class: 'sec' }, t);
+    // name and description: centered title, the value below with an edit button
+    const editable = (label, value, allowed, type, key, multiline) => {
+      const box = h('div', { class: 'cd-edit' });
+      const show = () => {
+        const val = h('div', { class: 'cd-val' + (value ? '' : ' empty') }, value || (multiline ? 'No description' : 'No name'));
+        box.replaceChildren(h('div', { class: 'cd-center sec' }, label),
+          h('div', { class: 'cd-valrow' }, val, allowed ? h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Edit ' + label.toLowerCase(), html: ic.edit, onclick: edit }) : null));
+      };
+      const edit = () => {
+        const inp = multiline ? h('textarea', { class: 'input', rows: 4, maxlength: 500 }) : h('input', { class: 'input', maxlength: 120 }); inp.value = value || '';
+        box.replaceChildren(h('div', { class: 'cd-center sec' }, label), inp,
+          h('div', { class: 'row-flex', style: { gap: '8px', marginTop: '8px' } },
+            h('button', { class: 'btn ghost', type: 'button', style: { flex: 1 }, onclick: show }, 'Cancel'),
+            h('button', { class: 'btn', type: 'button', style: { flex: 1 }, onclick: async (e) => { e.currentTarget.disabled = true; try { await mx.putState(roomId, type, { [key]: inp.value.trim() }); value = inp.value.trim(); if (type === 'm.room.name' && mxRooms[roomId]) { mxRooms[roomId].name = value; mxSave(); renderSidebar(); if (S.conv === MX + roomId) renderHead(S.conv); } toast('Saved'); show(); } catch (ex) { fail(ex); e.currentTarget.disabled = false; } } }, 'Save')));
+        inp.focus();
+      };
+      show(); return box;
+    };
+    const noEdit = !can('m.room.name') && !can('m.room.topic') ? h('div', { class: 'muted cd-hint' }, 'Only moderators and admins of this room can change its name, description and settings. (Your level: ' + (mine >= 1e9 ? 'creator' : mine) + ', needed: ' + need(pl, 'm.room.name') + ')') : null;
+    const nameBox = editable('Name', name.name || (mxRooms[roomId] && mxRooms[roomId].name) || '', can('m.room.name'), 'm.room.name', 'name', false);
+    const topicBox = editable('Description', topic.topic || '', can('m.room.topic'), 'm.room.topic', 'topic', true);
+    // access
+    const opts = (cur, list, set, allowed) => list.map(([v, t, d]) => h('button', { type: 'button', class: 'cd-opt' + (cur === v ? ' on' : ''), disabled: !allowed, onclick: async () => { if (cur === v) return; try { await set(v); toast('Updated'); load(); } catch (ex) { fail(ex); } } }, h('span', { class: 'cd-dot' }), h('span', {}, h('b', {}, t), d ? h('small', {}, d) : null)));
+    let members = [], invited = [], knocks = [], banned = [];
+    const memberRow = (m) => {
+      const l = lvl(pl, m.id), self = m.id === me, role = roleOf(l);
+      const acts = [];
+      if (!self) {
+        if (mine >= need(pl, 'm.room.power_levels') && mine > l) {
+          if (l !== PL_ADMIN && mine >= PL_ADMIN) acts.push([ic.users, 'Make admin', () => setLevel(m, PL_ADMIN)]);
+          if (l !== PL_MOD) acts.push([ic.users, 'Make moderator', () => setLevel(m, PL_MOD)]);
+          if (l >= PL_MOD) acts.push([ic.users, 'Remove role', () => setLevel(m, 0)]);
+        }
+        if (mine >= (pl.kick != null ? pl.kick : 50) && mine > l) acts.push([ic.userPlus, 'Kick', () => moderate(m, 'kick')]);
+        if (mine >= (pl.ban != null ? pl.ban : 50) && mine > l) acts.push([ic.block, 'Ban', () => moderate(m, 'ban')]);
+        acts.unshift([ic.userPlus, 'New chat', () => mxNewChatWith(m.id)]);
+        acts.push([ic.block, mxIgnored.has(m.id) ? 'Unblock user' : 'Block user', () => mxToggleBlock(m.id)]);
+        acts.push([ic.flag, 'Report', () => reportUser(m)]);
+      }
+      if (m.name) mxNames[m.id] = m.name;
+      const mrow = h('div', { class: 'cd-member' }, (() => { const a = mxUserAv(m.id, 36); if (m.avatar) mxNoteAv(m.id, m.avatar); if (!self) onHold(a, () => mxUserMenu(a, m.id, roomId)); return a; })(),
+        h('div', { class: 'cd-mi' }, h('div', { class: 'cd-mn' }, (m.name || m.id.replace(/^@/, '').split(':')[0]) + (self ? ' (you)' : '')), h('div', { class: 'cd-mid' }, m.id)),
+        role ? h('span', { class: 'cd-role' }, role) : null,
+        acts.length ? h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Actions', html: ic.dotsV, onclick: (e) => popMenu(e.currentTarget, acts) }) : null);
+      if (!self) onHold(mrow, () => mxUserMenu(mrow, m.id, roomId));
+      return mrow;
+    };
+    async function setLevel(m, level) { try { await mx.setPower(roomId, m.id, level); toast('Updated'); load(); } catch (ex) { fail(ex); } }
+    async function moderate(m, what) {
+      const reason = prompt((what === 'ban' ? 'Ban ' : 'Kick ') + (m.name || m.id) + '? Optional reason:', '');
+      if (reason === null) return;
+      try { await mx[what](roomId, m.id, reason.trim()); toast(what === 'ban' ? 'Banned' : 'Removed'); load(); } catch (ex) { fail(ex); }
+    }
+    async function reportUser(m) {
+      const reason = prompt('Report ' + (m.name || m.id) + ' to the server administrators. What is the problem?', '');
+      if (reason === null) return;
+      try { await mx.report(roomId, m.id, reason.trim()); toast('Reported'); } catch (ex) { fail(ex); }
+    }
+    const peopleBox = h('div', { class: 'cd-people' }, sec('People'), h('div', { class: 'empty' }, 'Loading people…'));
+    body.replaceChildren(...[
+      nameBox, topicBox, noEdit,
+      h('button', { class: 'btn ghost', style: { width: '100%', marginTop: '12px' }, onclick: () => openMxInvitePeople(roomId) }, 'Invite people'),
+      sec('Access and visibility'),
+      h('div', { class: 'muted' }, 'Who can join the room?'),
+      h('div', { class: 'cd-opts' }, opts(rule, [['public', 'Anyone', 'Everyone who knows the address can join'], ['knock', 'Ask first', 'People ask and a moderator lets them in'], ['invite', 'Invite only', 'Only people you invite']], (v) => mx.putState(roomId, 'm.room.join_rules', { join_rule: v }), can('m.room.join_rules'))),
+      h('div', { class: 'muted', style: { marginTop: '12px' } }, 'Chat history visibility'),
+      h('div', { class: 'cd-opts' }, opts(hist, [['world_readable', 'Anyone', 'Anyone can read the history, even without joining'], ['shared', 'Members (full history)', 'All members can read everything, also from before they joined'], ['invited', 'Since invited', 'Members only see messages from when they were invited'], ['joined', 'Since joined', 'Members only see messages sent while they were in the room']], (v) => mx.putState(roomId, 'm.room.history_visibility', { history_visibility: v }), can('m.room.history_visibility'))),
+      peopleBox,
+      h('button', { class: 'btn danger', style: { width: '100%', marginTop: '16px' }, onclick: () => mxDeleteChat(MX + roomId) }, 'Leave room')].filter(Boolean));
+    // people are loaded after everything else is on screen (big rooms are slow), listed 40 at a time and searchable
+    let all;
+    try { all = await mx.roomMembers(roomId); } catch (ex) { if (!gone()) peopleBox.replaceChildren(sec('People'), h('div', { class: 'empty' }, 'Could not load the people.'), h('button', { class: 'btn ghost', onclick: load }, 'Try again')); return; }
+    if (gone()) return;
+    members = all.filter((m) => m.membership === 'join').sort((a, b) => lvl(pl, b.id) - lvl(pl, a.id) || (a.name || a.id).localeCompare(b.name || b.id));
+    invited = all.filter((m) => m.membership === 'invite'); knocks = all.filter((m) => m.membership === 'knock'); banned = all.filter((m) => m.membership === 'ban');
+    const list = h('div', { class: 'cd-list' }); let shown = 30, q = '';
+    const find = h('input', { class: 'input', type: 'search', placeholder: 'Search people', autocomplete: 'off', 'aria-label': 'Search people', oninput: (e) => { q = e.target.value.trim().toLowerCase(); shown = 30; paint(); } });
+    const paint = () => {
+      const f = q ? members.filter((m) => (m.name || '').toLowerCase().includes(q) || m.id.toLowerCase().includes(q)) : members;
+      const more = f.length > shown ? h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', margin: '8px 0' }, onclick: () => { shown += 30; paint(); } }, 'Load more (' + (f.length - shown) + ')') : null;
+      list.replaceChildren(...[...f.slice(0, shown).map(memberRow), more, !f.length ? h('div', { class: 'empty' }, 'Nobody found') : null].filter(Boolean));
+      list._total = f.length;
+    };
+    paint();
+    peopleBox.replaceChildren(...[
+      knocks.length ? sec('Asking to join (' + knocks.length + ')') : null,
+      pager(knocks, (m) => h('div', { class: 'cd-member' }, h('div', { class: 'cd-mi' }, h('div', { class: 'cd-mn' }, m.name || m.id), h('div', { class: 'cd-mid' }, m.id)),
+        h('button', { class: 'btn', style: { padding: '6px 12px' }, onclick: async () => { try { await mx.invite(roomId, m.id); toast('Invited'); load(); } catch (ex) { fail(ex); } } }, 'Let in'),
+        h('button', { class: 'btn ghost', style: { padding: '6px 12px' }, onclick: async () => { try { await mx.kick(roomId, m.id); load(); } catch (ex) { fail(ex); } } }, 'Decline'))),
+      sec('People (' + members.length + ')'), find, list,
+      invited.length ? sec('Invited (' + invited.length + ')') : null,
+      pager(invited, (m) => h('div', { class: 'cd-member' }, h('div', { class: 'cd-mi' }, h('div', { class: 'cd-mn' }, m.name || m.id), h('div', { class: 'cd-mid' }, m.id)), mine >= (pl.kick != null ? pl.kick : 50) ? h('button', { class: 'btn ghost', style: { padding: '6px 12px' }, onclick: async () => { try { await mx.kick(roomId, m.id); load(); } catch (ex) { fail(ex); } } }, 'Cancel') : null)),
+      banned.length ? sec('Banned (' + banned.length + ')') : null,
+      pager(banned, (m) => h('div', { class: 'cd-member' }, h('div', { class: 'cd-mi' }, h('div', { class: 'cd-mn' }, m.name || m.id), h('div', { class: 'cd-mid' }, m.reason || m.id)), mine >= (pl.ban != null ? pl.ban : 50) ? h('button', { class: 'btn ghost', style: { padding: '6px 12px' }, onclick: async () => { try { await mx.unban(roomId, m.id); load(); } catch (ex) { fail(ex); } } }, 'Unban') : null))
+    ].filter(Boolean));
+  }
+  load();
+}
+// a list shown 30 at a time with a "Load more" button
+function pager(arr, fn, step = 30) {
+  let n = step; const box = h('div');
+  const paint = () => box.replaceChildren(...[...arr.slice(0, n).map(fn), arr.length > n ? h('button', { class: 'btn ghost', type: 'button', style: { width: '100%', margin: '6px 0' }, onclick: () => { n += step; paint(); } }, 'Load more (' + (arr.length - n) + ')') : null].filter(Boolean));
+  paint(); return box;
 }
 function openMxChatMenu(conv) {
   const id = mxRoomOf(conv), r = mxRooms[id] || {};
@@ -2747,6 +3488,8 @@ function popMenu(anchor, items) {
   const off = (e) => { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } };
   setTimeout(() => document.addEventListener('pointerdown', off, true), 0);
   document.body.append(pop);
+  const ph = pop.offsetHeight; // no room below the button (e.g. a member near the bottom of a panel): open upwards
+  if (r.bottom + 6 + ph > innerHeight - 8) pop.style.top = Math.max(8, Math.round(r.top - ph - 6)) + 'px';
 }
 const STATUS_INFO = { auto: ['Auto', 'Shown as online while the app is open.'], busy: ['Busy', 'Incoming calls are declined automatically.'], invisible: ['Invisible', 'Others see you as offline. You still receive everything.'] };
 const myStatus = () => (STATUS_INFO[S.settings.status] ? S.settings.status : 'auto');
@@ -2772,7 +3515,7 @@ function openStatus() {
 }
 function sideMenu(e) {
   popMenu(e.currentTarget, [
-    S.conv && !isNarrow() && [ic.search, 'Search in chat', openSearch],
+    S.conv && !isNarrow() && [ic.search, 'Search', openSearch],
     [`<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="6.5" fill="${{ auto: '#2fb36d', busy: '#e5484d', invisible: '#8a8f98' }[myStatus()]}"/></svg>`, 'Status: ' + STATUS_INFO[myStatus()][0], openStatus],
     [ic.qr, 'Share profile', openShareProfile],
     [ic.qr, 'Scan QR', openScanQr],
@@ -2784,12 +3527,13 @@ function sideMenu(e) {
 const isNarrow = () => matchMedia('(max-width: 820px)').matches;
 function chatMenu(e, conv) {
   popMenu(e.currentTarget, [
-    [ic.search, 'Search in chat', openSearch],
+    [ic.search, 'Search', openSearch],
     [ic.image, 'Shared media', () => openMediaPanel()],
     isMx(conv) && [ic.lock || ic.gear, 'Chat password', () => openMxPassword(mxRoomOf(conv))],
-    isMx(conv) && [ic.userPlus, 'Invite people', () => openMxInvitePeople(mxRoomOf(conv))],
+    isMx(conv) && [ic.users, 'Chat details', () => openChatDetails(mxRoomOf(conv))],
     isMx(conv) && mxPeerOf(conv) && [ic.block, mxIgnored.has(mxPeerOf(conv)) ? 'Unblock user' : 'Block user', () => mxToggleBlock(mxPeerOf(conv))],
     (!S.me.isAdmin || isMx(conv)) && [ic.trash, 'Clear chat', () => clearLocalChat(conv)],
+    isMx(conv) && [ic.block, 'Leave room', () => mxDeleteChat(conv)],
     [muteText(conv) ? ic.bellOff : ic.bell, muteText(conv) ? 'Muted · change' : 'Mute notifications', () => openMuteSheet(conv)],
     S.me.isAdmin && !isMx(conv) && [ic.dotsV, 'Chat options', () => openChatMenu(conv)],
     [ic.gear, 'Settings', openSettings]]);
@@ -2906,7 +3650,7 @@ function wireSwipe(chat) {
     if (!mode) {
       if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) { ok = false; return; }   // it's a vertical scroll
       if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
-      if (dx < 0 && !mediaPanel) { panel = openMediaPanel({ drag: true }); mode = 'open'; }
+      if (dx < 0 && !mediaPanel) { ok = false; return; } // swiping a message to the left now replies to it
       else if (dx > 0 && mediaPanel) { panel = mediaPanel; mode = 'close'; }
       else if (dx > 0 && !mediaPanel && isNarrow() && appEl.classList.contains('in-chat')) { mode = 'back'; w = chat.offsetWidth || innerWidth; chat.style.transition = 'none'; sideEl.style.transition = 'none'; sideEl.style.visibility = 'visible'; sideEl.style.pointerEvents = 'none'; }
       else { ok = false; return; }
@@ -3032,8 +3776,14 @@ async function clearLocalChat(conv) {
 }
 async function mxDeleteChat(conv) {
   const id = mxRoomOf(conv);
-  if (!confirm('Delete this chat? You leave the Matrix room and the messages are removed from this device.')) return;
-  try { await mx.leave(id); } catch {}
+  const own = mxOwnStoryRoom() && mxOwnStoryRoom().id === id;
+  if (!confirm(own ? 'Leave your story room? Everybody is removed from it first, so nobody can see your stories any more.' : 'Delete this chat? You leave the Matrix room and the messages are removed from this device.')) return;
+  if (own) { // the owner empties the room before leaving
+    try { const me = mx.account().userId; for (const m of await mx.roomMembers(id)) if (m.id !== me && (m.membership === 'join' || m.membership === 'invite')) await mx.kick(id, m.id, 'Stories room closed').catch(() => {}); } catch {}
+    try { await mx.putData('org.intersect.stories', {}); } catch {}
+  }
+  try { await mx.leave(id); } catch (ex) { return toast('Could not leave: ' + ((ex && ex.message) || 'unknown error')); }
+  delete mxInvites[id];
   for (const m of await db.msgsByConv(conv, 100000)) { await db.msgDelete(m.id); await db.blobDel(m.id); }
   await db.keyDel(conv); delete mxRooms[id]; await mxSave();
   if (S.conv === conv) closeChat();
@@ -3427,7 +4177,44 @@ function cleanReply(r, fromMe) {
   if (!r || typeof r !== 'object' || !cleanId(r.id)) return null;
   return { id: cleanId(r.id), mineQuoted: fromMe ? r.by === 'me' : r.by === 'peer', snip: String(r.snip || '').slice(0, 80) };
 }
+// ---- swipe a message to the left to reply to it
+function wireReplySwipe(box) {
+  let row = null, rec = null, x0 = 0, y0 = 0, mode = 0, hit = false, ico = null;
+  const reset = (anim) => {
+    if (!row) return; const r = row, i = ico; row = null; ico = null;
+    r.style.transition = anim ? 'transform .18s ease-out' : ''; r.style.transform = '';
+    setTimeout(() => { r.style.transition = ''; if (i) i.remove(); }, 220);
+  };
+  box.addEventListener('touchstart', (e) => {
+    row = null; mode = 0; hit = false;
+    if (e.touches.length !== 1 || !V.conv) return;
+    const t = e.target; if (t.closest('.alb-track, a, button, input, textarea, video, audio, .poll-opt, .mheart, .quote, .chips')) return;
+    const r = t.closest('.row[data-id]'); if (!r) return;
+    rec = V.recs.get(r.dataset.id); if (!rec || rec.status === 'sending' || rec.deleted) return;
+    row = r; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY;
+  }, { passive: true });
+  box.addEventListener('touchmove', (e) => {
+    if (!row) return;
+    const dx = e.touches[0].clientX - x0, dy = e.touches[0].clientY - y0;
+    if (!mode) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { row = null; return; } // vertical scroll
+      if (dx > -10 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
+      mode = 1; ico = h('span', { class: 'swipe-ico', html: ic.reply }); row.append(ico); row.style.transition = 'none';
+    }
+    const d = Math.max(-96, dx * 0.85);
+    row.style.transform = `translateX(${d}px)`;
+    const now = d <= -56; if (now !== hit) { hit = now; ico.classList.toggle('on', now); if (now && navigator.vibrate) navigator.vibrate(10); }
+  }, { passive: true });
+  const end = () => { if (row && mode && hit && rec) startReply(rec); reset(true); mode = 0; hit = false; };
+  box.addEventListener('touchend', end, { passive: true });
+  box.addEventListener('touchcancel', () => { reset(true); mode = 0; hit = false; }, { passive: true });
+}
+// ---- after replying without scrolling: round "down" button above the mic that jumps to the newest message
+let toBottomBtn = null;
+function hideToBottom() { if (toBottomBtn) toBottomBtn.classList.remove('show'); }
+function showToBottom() { if (toBottomBtn) toBottomBtn.classList.add('show'); }
 function startReply(rec) {
+  const msgs = V.msgsEl, keepTop = msgs.scrollTop, wasAtBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 140;
   V.edit = null;
   V.replyTo = { id: rec.id, conv: rec.conv, mine: !!rec.mine, snip: snipOf(rec) };
   const who = rec.mine ? 'yourself' : (rec.nick || profileOf(rec.conv).displayName || 'them');
@@ -3436,6 +4223,13 @@ function startReply(rec) {
   replyBar.style.display = '';
   replyBar.querySelector('button').addEventListener('pointerdown', (e) => e.preventDefault());
   if (!S.settings.vkb) inputEl.focus(); else inputEl.focus({ preventScroll: true });
+  if (S.settings.replyScroll) { V.pinned = true; V.forceUntil = Date.now() + 700; V.stick(); }   // setting: jump to the newest message
+  else if (!wasAtBottom) { // default: the chat stays exactly where it is, and a button offers the way down
+    V.pinned = false; V.forceUntil = 0;
+    const keep = () => { msgs.scrollTop = keepTop; };
+    requestAnimationFrame(() => { keep(); setTimeout(keep, 120); setTimeout(keep, 350); });
+    showToBottom();
+  }
 }
 // ---- edit own text messages (Matrix: standard m.replace edit that every Matrix app shows; password chats / Intersect: encrypted control message)
 function startEdit(rec) {
@@ -3462,8 +4256,9 @@ function clearReply() { V.edit = null; V.replyTo = null; if (replyBar) { replyBa
 function quoteEl(rec) {
   const rp = rec.reply;
   const who = rp.mineQuoted ? 'You' : (rec.mine ? (profileOf(rec.conv).displayName || 'Them') : (rec.nick || profileOf(rec.conv).displayName || 'Them'));
-  const q = h('div', { class: 'quote', onclick: async (e) => {
+  const q = h('div', { class: 'quote ' + (rp.mineQuoted ? 'q-mine' : 'q-theirs'), onclick: async (e) => {
     e.stopPropagation();
+    if (q._story) { if (q._story.kind === 'image') return openViewer(q._story); }   // an answered story: just show the photo
     let row = V.msgsEl.querySelector(`.row[data-id="${rp.id}"]`);
     if (!row) { // older than what is on screen
       const all = await db.msgsByConv(V.conv, 100000);
@@ -3475,6 +4270,8 @@ function quoteEl(rec) {
     V.pinned = false; V.forceUntil = 0; row.scrollIntoView({ block: 'center', behavior: 'smooth' });
     row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1400);
   } }, h('div', { class: 'q-who' }, who), h('div', { class: 'q-snip' }, rp.snip || 'Message'));
+  // a story being answered: show that photo/video straight from the stories room (nothing is uploaded again)
+  db.msgGet(rp.id).then(async (o) => { if (o && o.conv !== rec.conv && o.type === 'media' && (o.kind === 'image' || o.kind === 'video')) { const u = await urlFor(o.id); if (u) { q._story = o; q.insertBefore(o.kind === 'video' ? h('video', { src: u + '#t=0.1', class: 'q-thumb', muted: '', preload: 'metadata', playsinline: '' }) : h('img', { src: u, class: 'q-thumb', alt: '' }), q.firstChild); } } }).catch(() => {});
   return q;
 }
 

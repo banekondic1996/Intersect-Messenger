@@ -21,8 +21,21 @@ export function createMatrix({ load, save }) {
   const enc = encodeURIComponent;
 
   const url = (path) => st.hs + path;
-  async function req(method, path, body, { auth = true, raw = false, hs, signal, headers = {} } = {}) {
+  // background lookups (avatars, member lists, downloads) run a few at a time, so a big room list can't exhaust the browser
+  // (ERR_INSUFFICIENT_RESOURCES) or block the requests you wait for, like Chat details
+  let active = 0; const waiting = [];
+  let held = false;
+  const pump = () => { while (waiting.length && active < 2 && !held) waiting.shift()(); };
+  const hold = (v) => { held = !!v; if (!held) pump(); };   // something the user waits for (Chat details) pauses the background lookups
+  const low = async (fn) => {
+    while (active >= 2 || held) await new Promise((r) => waiting.push(r));
+    active++;
+    try { return await fn(); } finally { active--; pump(); }
+  };
+  const req = (method, path, body, opts = {}) => req0(method, path, body, opts);
+  async function req0(method, path, body, { auth = true, raw = false, hs, signal, headers = {} } = {}) {
     const base = hs || (st && st.hs);
+    if (auth && !st) throw new MxError(401, 'M_MISSING_TOKEN', 'not logged in'); // never send a request without a token (e.g. right after logout)
     let res;
     try {
       res = await fetch(base + path, {
@@ -93,12 +106,49 @@ export function createMatrix({ load, save }) {
   const createDm = (userId) => req('POST', '/_matrix/client/v3/createRoom', { is_direct: true, invite: [userId], preset: 'trusted_private_chat', visibility: 'private' }).then((r) => r.room_id);
   const join = (roomId, via = []) => { const servers = [...new Set([...via, roomId.split(':').slice(1).join(':')].filter(Boolean))]; return req('POST', `/_matrix/client/v3/join/${enc(roomId)}${servers.length ? '?' + servers.map((s) => 'server_name=' + encodeURIComponent(s)).join('&') : ''}`, {}); };
   const leave = (roomId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/leave`, {}).then(() => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/forget`, {}).catch(() => {}));
-  const members = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/joined_members`).then((r) => r.joined || {});
-  const roomAvatar = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/state/m.room.avatar`).then((r) => r && r.url).catch(() => null);
+  const members = (roomId) => low(() => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/joined_members`)).then((r) => r.joined || {});
+  const roomAvatar = (roomId) => low(() => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/state/m.room.avatar`)).then((r) => r && r.url).catch(() => null);
   const profile = (userId) => req('GET', `/_matrix/client/v3/profile/${enc(userId)}`, undefined, { auth: false }).catch(() => ({}));
   // joinRule 'invite' (private_chat) or 'public' (anyone who knows the address / id can join; not listed in the directory)
   const createRoom = (name, joinRule = 'invite', alias) => req('POST', '/_matrix/client/v3/createRoom', { name, preset: joinRule === 'public' ? 'public_chat' : 'private_chat', visibility: 'private', ...(alias ? { room_alias_name: alias } : {}) }).then((r) => r.room_id);
+  const createStories = (name, invite) => req('POST', '/_matrix/client/v3/createRoom', { name, topic: 'Intersect Messenger stories', preset: 'private_chat', visibility: 'private', invite }).then((r) => r.room_id);
+  const history = (roomId, limit = 40) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/messages?dir=b&limit=${limit}`).then((r) => r.chunk || []);
+  const getData = (type) => req('GET', `/_matrix/client/v3/user/${enc(st.userId)}/account_data/${enc(type)}`).catch((e) => (e && e.status === 404 ? null : Promise.reject(e)));
+  const putData = (type, content) => req('PUT', `/_matrix/client/v3/user/${enc(st.userId)}/account_data/${enc(type)}`, content);
+  const historyPage = (roomId, from, limit = 40) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/messages?dir=b&limit=${limit}${from ? '&from=' + enc(from) : ''}&filter=${enc(JSON.stringify({ lazy_load_members: true }))}`);
+  // the create event (its sender is the room's creator; rooms of version 12 and later give the creator top power without listing them)
+  const createEvent = async (roomId) => {
+    const c = await state(roomId, 'm.room.create'); const out = { ...c };
+    if (/^!/.test(roomId) && !/:/.test(roomId)) { try { const ev = await req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/event/${enc('$' + roomId.slice(1))}`); out.sender = ev.sender; } catch {} }
+    else if (!out.creator) { try { const j = await req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/messages?dir=f&limit=1&filter=${enc(JSON.stringify({ types: ['m.room.create'] }))}`); const ev = (j.chunk || [])[0]; if (ev) out.sender = ev.sender; } catch {} }
+    return out;
+  };
+  const redact = (roomId, eventId) => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/redact/${enc(eventId)}/${enc('r' + Date.now() + Math.random().toString(36).slice(2, 8))}`, {});
   const invite = (roomId, userId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/invite`, { user_id: userId });
+  // ---- room details: state, members, moderation, reports
+  const state = (roomId, type, key = '') => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/state/${enc(type)}/${enc(key)}`).catch((e) => (e && e.status === 404 ? {} : Promise.reject(e)));
+  const putState = (roomId, type, content, key = '') => req('PUT', `/_matrix/client/v3/rooms/${enc(roomId)}/state/${enc(type)}/${enc(key)}`, content);
+  const roomMembers = (roomId) => req('GET', `/_matrix/client/v3/rooms/${enc(roomId)}/members`).then((r) => (r.chunk || []).map((e) => ({ id: e.state_key, membership: (e.content || {}).membership, name: (e.content || {}).displayname || '', avatar: (e.content || {}).avatar_url || '', reason: (e.content || {}).reason || '' })));
+  const kick = (roomId, userId, reason) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/kick`, { user_id: userId, ...(reason ? { reason } : {}) });
+  const ban = (roomId, userId, reason) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/ban`, { user_id: userId, ...(reason ? { reason } : {}) });
+  const unban = (roomId, userId) => req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/unban`, { user_id: userId });
+  async function setPower(roomId, userId, level) {
+    const pl = await state(roomId, 'm.room.power_levels');
+    const users = { ...(pl.users || {}) };
+    if (level === (pl.users_default || 0)) delete users[userId]; else users[userId] = level;
+    return putState(roomId, 'm.room.power_levels', { ...pl, users });
+  }
+  // Matrix report API: a user (spec 1.14), falling back to the room report (1.13) and finally to a message report
+  async function report(roomId, userId, reason, eventId) {
+    const body = { reason: String(reason || '').slice(0, 500) };
+    if (eventId) return req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/report/${enc(eventId)}`, { ...body, score: -100 });
+    try { return await req('POST', `/_matrix/client/v3/users/${enc(userId)}/report`, body); }
+    catch (e) { if (e.status !== 404 && e.status !== 405 && e.errcode !== 'M_UNRECOGNIZED') throw e; }
+    return req('POST', `/_matrix/client/v3/rooms/${enc(roomId)}/report`, { reason: (userId ? userId + ': ' : '') + body.reason });
+  }
+  const searchUsers = (term) => req('POST', '/_matrix/client/v3/user_directory/search', { search_term: term, limit: 25 }).then((r) => r.results || []);
+  const searchRooms = (term) => req('POST', '/_matrix/client/v3/publicRooms', { filter: { generic_search_term: term }, limit: 25 }).then((r) => r.chunk || []);
+  const poke = () => { try { abort && abort.abort(); } catch {} }; // ends the waiting sync request so the next one starts right away
   const whoami = () => req('GET', '/_matrix/client/v3/account/whoami');
   const devices = () => req('GET', '/_matrix/client/v3/devices').then((r) => r.devices || []);
   async function deleteDevice(id, password) { // needs "user-interactive auth": first call returns a session, second proves the password
@@ -134,8 +184,10 @@ export function createMatrix({ load, save }) {
     const m = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxc || '');
     if (!m) throw new MxError(400, 'M_BAD', 'bad mxc');
     for (const p of [`/_matrix/client/v1/media/download/${enc(m[1])}/${enc(m[2])}`, `/_matrix/media/v3/download/${enc(m[1])}/${enc(m[2])}`]) {
-      const res = await req('GET', p, undefined, { raw: true });
+      const res = await low(() => req('GET', p, undefined, { raw: true }));
       if (res.ok) return res.arrayBuffer();
+      const e = await res.clone().json().catch(() => ({}));
+      if (e.errcode === 'M_NOT_FOUND') break; // the file is really gone: no point in asking the old endpoint too
     }
     throw new MxError(404, 'M_NOT_FOUND', 'gone');
   }
@@ -165,5 +217,5 @@ export function createMatrix({ load, save }) {
   }
   function stop() { running = false; try { abort && abort.abort(); } catch {} }
 
-  return { init, account, login, setPusher, removePusher, pollInfo, ssoStart, loginToken, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
+  return { historyPage, createEvent, stateLow: (roomId, type) => low(() => state(roomId, type)), profileLow: (u) => low(() => profile(u)), hold, getData, putData, history, createStories, redact, init, account, login, searchUsers, searchRooms, poke, setPusher, removePusher, pollInfo, state, putState, roomMembers, kick, ban, unban, setPower, report, ssoStart, loginToken, logout, discover, createDm, join, leave, members, roomAvatar, profile, myProfile, setDisplayName, typing, receipt, ignored, setIgnored, setPresence, presence, setRoomName, setAvatar, createRoom, invite, whoami, devices, deleteDevice, send, upload, download, start, stop, isRunning: () => running };
 }

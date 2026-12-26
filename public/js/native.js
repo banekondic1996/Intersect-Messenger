@@ -40,6 +40,8 @@ export const nat = {
   // call audio routing: 'earpiece' | 'speaker' | 'bluetooth'
   routes: () => (native ? safe(() => P.audioRoutes(), { routes: ['earpiece', 'speaker'], current: 'earpiece' }) : null),
   setRoute: (route) => native && safe(() => P.setAudioRoute({ route })),
+  voicePlay: async (blob, pos) => native && P.voicePlay({ data: await b64(blob), pos: pos || 0 }),
+  voiceControl: (op, extra) => native ? safe(() => P.voiceControl({ op, ...(extra || {}) }), { ended: true }) : null,
   callMode: (on) => native && safe(() => P.callMode({ on })),
   saveToGallery: async (blob, name) => native && safe(async () => P.saveToGallery({ data: await b64(blob), name: name || 'intersect', mime: blob.type || 'application/octet-stream' }), null),
 };

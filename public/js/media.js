@@ -121,8 +121,10 @@ export async function boostAudio(stream, gain, pitch = 0, live = false) {
       if (on) { src.connect(ps.input); ps.output.connect(g); } else src.connect(g);
       shifted = on;
     };
+    src.connect(g); // default path; route() re-patches it when the pitch shifter is needed (without this a pitch of 0 left the stream silent)
     route(shift ? pitch : 0);
-    g.connect(comp); comp.connect(dest);
+    const trim = ctx.createGain(); trim.gain.value = 0.5; // the compressor adds make-up gain of its own; trim it so loud voices don't clip
+    g.connect(comp); comp.connect(trim); trim.connect(dest);
     return { stream: new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]), ctx, note: 'boost', close() { try { ctx.close(); } catch {} },
       setGain(v) { g.gain.value = Math.min(4, Math.max(0.1, v)); }, setPitch: route };
   } catch { try { ctx.close(); } catch {} return { ...plain, note: 'ctx-error' }; }
@@ -130,7 +132,7 @@ export async function boostAudio(stream, gain, pitch = 0, live = false) {
 
 export class VoiceRecorder {
   async start(gain = 1, pitch = 0) {
-    this.raw = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    this.raw = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false } });
     this.boost = await boostAudio(this.raw, gain, pitch);
     this.stream = this.boost.stream;
     this.mime = pickRecorderMime();

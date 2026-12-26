@@ -9,7 +9,9 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.media.AudioDeviceInfo;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -253,6 +255,63 @@ public class IntersectNativePlugin extends Plugin {
             else { try { am.stopBluetoothSco(); } catch (Exception ignored) {} am.setBluetoothScoOn(false); am.setSpeakerphoneOn(route.equals("speaker")); }
         }
         call.resolve();
+    }
+
+    // ---------------------------------------------------------------- voice messages through the earpiece
+    // The WebView plays media with the "media" usage, which Android never sends to the earpiece. So with the
+    // "earpiece" setting on, voice messages are played here with the voice-call usage in communication mode.
+    private MediaPlayer vp;
+    private boolean vpEnded = false;
+
+    private void voiceRelease() {
+        if (vp != null) { try { vp.stop(); } catch (Exception ignored) {} try { vp.release(); } catch (Exception ignored) {} vp = null; }
+        AudioManager am = audio();
+        try {
+            if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice(); else am.setSpeakerphoneOn(false);
+            am.setMode(AudioManager.MODE_NORMAL);
+        } catch (Exception ignored) {}
+    }
+
+    @PluginMethod
+    public void voicePlay(PluginCall call) {
+        String data = call.getString("data");
+        int pos = call.getInt("pos", 0);
+        if (data == null) { call.reject("no data"); return; }
+        try {
+            voiceRelease();
+            File f = new File(ctx().getCacheDir(), "voice-play.bin");
+            try (FileOutputStream os = new FileOutputStream(f)) { os.write(Base64.decode(data, Base64.DEFAULT)); }
+            AudioManager am = audio();
+            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            if (Build.VERSION.SDK_INT >= 31) { AudioDeviceInfo d = findDevice("earpiece"); if (d != null) am.setCommunicationDevice(d); }
+            else am.setSpeakerphoneOn(false);
+            vpEnded = false;
+            vp = new MediaPlayer();
+            vp.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+            vp.setDataSource(f.getAbsolutePath());
+            vp.setOnCompletionListener(m -> vpEnded = true);
+            vp.prepare();
+            if (pos > 0) vp.seekTo(pos);
+            vp.start();
+            call.resolve();
+        } catch (Exception e) { voiceRelease(); call.reject(String.valueOf(e.getMessage())); }
+    }
+
+    @PluginMethod
+    public void voiceControl(PluginCall call) {
+        String op = call.getString("op", "state");
+        JSObject o = new JSObject();
+        try {
+            if (vp != null) {
+                if (op.equals("pause") && vp.isPlaying()) vp.pause();
+                else if (op.equals("resume") && !vpEnded) vp.start();
+                else if (op.equals("seek")) { vp.seekTo(call.getInt("pos", 0)); vpEnded = false; if (!vp.isPlaying() && call.getBoolean("play", false)) vp.start(); }
+                else if (op.equals("stop")) { voiceRelease(); o.put("ended", true); call.resolve(o); return; }
+                o.put("pos", vp.getCurrentPosition()); o.put("dur", vp.getDuration()); o.put("playing", vp.isPlaying()); o.put("ended", vpEnded);
+                if (vpEnded) voiceRelease();
+            } else { o.put("ended", true); }
+        } catch (Exception e) { o.put("ended", true); }
+        call.resolve(o);
     }
 
     // ---------------------------------------------------------------- save to gallery
